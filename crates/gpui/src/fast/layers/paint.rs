@@ -338,8 +338,10 @@ fn paint_children_of_layers(
         Some(Prepainted::Composite { scroll_offset, .. }) => {
             if let Some(id) = id {
                 crate::fast::layers::reuse::carry_paint(window, id);
-                composite(window, id, scroll_offset);
+                // Before compositing, which drops the record where it draws
+                // the content into the frame instead.
                 hover_changed_after_prepaint(window, id);
+                composite(window, id, scroll_offset);
             }
         }
     }
