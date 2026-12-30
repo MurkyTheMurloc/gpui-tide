@@ -2960,10 +2960,12 @@ mod decisions {
     /// A window holding a [`CardPage`] below a 20 px header.
     struct Card {
         page: Entity<CardPage>,
+        renders: Rc<Cell<u32>>,
     }
 
     impl Render for Card {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
             div()
                 .size_full()
                 .bg(rgb(0xffffff))
@@ -2989,6 +2991,7 @@ mod decisions {
                     counter,
                     extra: None,
                 }),
+                renders: Rc::default(),
             }
         });
         let any = window.into();
@@ -3560,6 +3563,62 @@ mod decisions {
             !asks_for_a_frame(cx, window),
             "and no frame is asked for after"
         );
+    }
+
+    /// A view drawn in the content of a layer, notified alone, builds the
+    /// view holding the container again, as it keeps no record of its own,
+    /// but the views around that view are drawn from last frame around it.
+    #[crate::test]
+    fn a_view_in_a_layer_notified_alone_builds_no_view_around_the_one_holding_it(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let painted: Rc<Cell<u32>> = Rc::default();
+        let shown = cx.new(|_| Shown {
+            color: 0xff0000,
+            tint: None,
+            source: Rc::default(),
+            painted: painted.clone(),
+        });
+        let (window, page) = card_with(cx, {
+            let shown = shown.clone();
+            move || {
+                div()
+                    .w(px(200.))
+                    .h(px(ROW_HEIGHT))
+                    .child(shown.clone())
+                    .into_any_element()
+            }
+        });
+        assert_eq!(scroll_page(cx, window, &page, -10.), Some(Decision::Bypass));
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Repaint)
+        );
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Composite)
+        );
+        let renders = with_window(cx, window, |window, cx| {
+            window
+                .root
+                .clone()
+                .and_then(|root| root.downcast::<Card>().ok())
+                .map(|card| card.read(cx).renders.clone())
+        })
+        .expect("the card");
+        let before = renders.get();
+
+        frame_after(cx, window, |cx| {
+            shown.update(cx, |shown, cx| {
+                shown.color = 0x00ff00;
+                cx.notify();
+            })
+        });
+        assert_eq!(painted.get(), 0x00ff00, "the view is drawn");
+        assert_eq!(renders.get(), before, "the card is drawn around the page");
     }
 
     #[crate::test]

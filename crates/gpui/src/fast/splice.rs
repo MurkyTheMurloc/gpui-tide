@@ -370,7 +370,7 @@ impl Window {
             }
             index += nested.nested + 1;
         }
-        if gaps.is_empty() || dirty_without_record(self, entity, previous) {
+        if gaps.is_empty() || dirty_without_record(self, entity, &gaps) {
             return None;
         }
 
@@ -545,7 +545,7 @@ impl Window {
             }
             index += nested.nested + 1;
         }
-        if gaps.is_empty() || dirty_without_record(self, entity, previous) {
+        if gaps.is_empty() || dirty_without_record(self, entity, &gaps) {
             return None;
         }
         // As in `splice_layout`: deferred draws outside the gaps could replay
@@ -1283,24 +1283,25 @@ fn copy_record(
     }
 }
 
-/// Whether a view drawn inside the view `entity`, whose record last frame
-/// is `previous`, is dirty without a record of its own among those nested
-/// in it, as a view drawn in a layer's content is: it can be built again
-/// only with the view, never as a gap the view is drawn from last frame
-/// around.
-fn dirty_without_record(window: &Window, entity: EntityId, previous: usize) -> bool {
+/// Whether a view drawn inside the view `entity` is dirty where no gap,
+/// one of the records `gaps` of last frame, holds it, as a view drawn in a
+/// layer's content or deferred from the view is: it is built again only
+/// with the view, never in a gap the view is drawn from last frame around.
+/// Each dirty view is followed up its view path: a gap met before `entity`
+/// builds it again (or refuses its own splice, by the same test).
+fn dirty_without_record(window: &Window, entity: EntityId, gaps: &[usize]) -> bool {
     let records = &window.rendered_frame.retained.records;
-    let nested = &records[previous + 1..=previous + records[previous].nested];
+    let gaps: SmallVec<[EntityId; 4]> = gaps
+        .iter()
+        .filter_map(|&gap| view_entity(&records[gap].id))
+        .collect();
+    let tree = &window.rendered_frame.dispatch_tree;
     window.dirty_views.iter().any(|view| {
         *view != entity
-            && window
-                .rendered_frame
-                .dispatch_tree
+            && tree
                 .view_path_reversed(*view)
-                .any(|around| around == entity)
-            && !nested
-                .iter()
-                .any(|record| view_entity(&record.id) == Some(*view))
+                .find(|around| *around == entity || gaps.contains(around))
+                == Some(entity)
     })
 }
 
