@@ -128,7 +128,9 @@ pub(crate) fn carry_prepaint_records(
 /// when it was painted, and the views drawn in it, on a frame that
 /// composites it without prepainting or painting it: so that the window
 /// keeps tracking them and their changes still draw a frame, as a list's
-/// layer does for its rows (`lists::keep_reads`).
+/// layer does for its rows (`lists::keep_reads`). Read in place, as
+/// painting the content reads them: see
+/// [`App::finish_recording_dependencies_in_place`].
 pub(crate) fn carry_reads(window: &Window, cx: &mut App, id: &GlobalElementId) {
     let Some(record) = window
         .fast_layers
@@ -138,7 +140,7 @@ pub(crate) fn carry_reads(window: &Window, cx: &mut App, id: &GlobalElementId) {
     else {
         return;
     };
-    cx.replay_dependencies(&record.dependencies);
+    cx.replay_dependencies_in_place(&record.dependencies);
     cx.entities.extend_accessed_recorded(record.views.iter());
 }
 

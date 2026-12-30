@@ -2887,11 +2887,13 @@ mod decisions {
 
     /// A page of its own view: a 100 px tall scroll container of rows, at
     /// y 20 of the window, whose content begins with a strip painted in the
-    /// colour of `tint`, read only as it is painted, and a [`Counter`]
-    /// below the container.
+    /// colour of `tint`, read only as it is painted, or only as it is
+    /// prepainted if `tint_read_in_prepaint`, and a [`Counter`] below the
+    /// container.
     struct CardPage {
         handle: ScrollHandle,
         tint: Entity<Tint>,
+        tint_read_in_prepaint: bool,
         painted: Rc<Cell<u32>>,
         counter: Entity<Counter>,
     }
@@ -2899,10 +2901,11 @@ mod decisions {
     impl Render for CardPage {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let (tint, painted) = (self.tint.clone(), self.painted.clone());
+            let in_prepaint = self.tint_read_in_prepaint.then(|| tint.clone());
             let strip = canvas(
-                |_, _, _| {},
-                move |bounds, _, window, cx| {
-                    let color = tint.read(cx).0;
+                move |_, _, cx| in_prepaint.map(|tint| tint.read(cx).0),
+                move |bounds, prepainted, window, cx| {
+                    let color = prepainted.unwrap_or_else(|| tint.read(cx).0);
                     painted.set(color);
                     window.paint_quad(crate::fill(bounds, rgb(color)));
                 },
@@ -2971,6 +2974,7 @@ mod decisions {
                 page: cx.new(|_| CardPage {
                     handle: ScrollHandle::new(),
                     tint,
+                    tint_read_in_prepaint: false,
                     painted: Rc::default(),
                     counter,
                 }),
@@ -3143,13 +3147,17 @@ mod decisions {
     /// changes a view beside the container, is drawn: the view holding the
     /// container is built again, not drawn from last frame around the view
     /// beside it with the layer's content as it was. `composited` sets
-    /// whether the last frame before composited the layer or painted it.
+    /// whether the last frame before composited the layer or painted it,
+    /// `in_prepaint` whether the content reads the model as it is
+    /// prepainted rather than painted.
     fn a_model_the_content_reads_is_drawn_when_a_view_beside_changes(
         cx: &mut TestAppContext,
         composited: bool,
+        in_prepaint: bool,
     ) {
         let (handle, page) = card(cx, point(px(300.), px(300.)));
         let window = handle.into();
+        page.update(cx, |page, _| page.tint_read_in_prepaint = in_prepaint);
         assert_eq!(scroll_page(cx, window, &page, -10.), Some(Decision::Bypass));
         assert_eq!(
             scroll_page(cx, window, &page, -10.),
@@ -3200,7 +3208,7 @@ mod decisions {
         if !crate::fast::layers::COMPILED {
             return;
         }
-        a_model_the_content_reads_is_drawn_when_a_view_beside_changes(cx, true);
+        a_model_the_content_reads_is_drawn_when_a_view_beside_changes(cx, true, false);
     }
 
     #[crate::test]
@@ -3210,7 +3218,27 @@ mod decisions {
         if !crate::fast::layers::COMPILED {
             return;
         }
-        a_model_the_content_reads_is_drawn_when_a_view_beside_changes(cx, false);
+        a_model_the_content_reads_is_drawn_when_a_view_beside_changes(cx, false, false);
+    }
+
+    #[crate::test]
+    fn a_model_composited_content_prepaint_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_model_the_content_reads_is_drawn_when_a_view_beside_changes(cx, true, true);
+    }
+
+    #[crate::test]
+    fn a_model_repainted_content_prepaint_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_model_the_content_reads_is_drawn_when_a_view_beside_changes(cx, false, true);
     }
 
     /// A view around the page that sets the text colour the page inherits.

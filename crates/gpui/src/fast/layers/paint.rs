@@ -293,7 +293,7 @@ fn end_repainted_children(window: &mut Window, cx: &mut App) {
     policy::note_surfaces_placed(window, &painting.id);
     painting.a11y = crate::fast::a11y::capture(window, &painting.prepaint_range);
     if let Some(recording) = painting.recording.take() {
-        painting.dependencies = cx.finish_recording_dependencies(recording).all;
+        painting.dependencies = cx.finish_recording_dependencies_in_place(recording).all;
     }
     let id = painting.id.clone();
     layer_mut(window, &id).prepainted = Some(Prepainted::Repaint(painting));
@@ -892,7 +892,7 @@ fn repaint(
         .painting
         .take()
         .expect("the layer being painted");
-    let paint_dependencies = cx.finish_recording_dependencies(recording).all;
+    let paint_dependencies = cx.finish_recording_dependencies_in_place(recording).all;
     window.take_hover_reads();
     let hovers: Rc<[_]> = window.retained_state.hover_dependencies[hovers_start..].into();
     let paint_end = window.paint_index();

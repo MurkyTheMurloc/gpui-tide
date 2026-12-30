@@ -144,6 +144,19 @@ struct LogRanges {
     offset_reads: Range<usize>,
 }
 
+impl LogRanges {
+    /// These stretches as a recording they are nested in reads the entities
+    /// and globals in them itself: only the states and scroll offsets stay
+    /// read through what is nested.
+    fn read_in_place(self) -> Self {
+        LogRanges {
+            entities: self.entities.start..self.entities.start,
+            globals: self.globals.start..self.globals.start,
+            ..self
+        }
+    }
+}
+
 impl AppDependencies {
     /// Stamps a change to the global of type `global_type`.
     pub(crate) fn global_changed(&mut self, global_type: TypeId) {
@@ -271,6 +284,30 @@ impl App {
         &mut self,
         recording: DependencyRecording,
     ) -> RecordedDependencies {
+        self.finish_recording(recording, false)
+    }
+
+    /// Ends `recording` as [`Self::finish_recording_dependencies`] does, but
+    /// leaves the entities and globals read while it was open to the
+    /// recording it is nested in as read by that one itself: for a scroll
+    /// layer's content, which the view holding the container draws with it,
+    /// never drawing it from last frame around another view. A change to
+    /// what the content reads then builds that view again rather than
+    /// drawing it from last frame around a view beside the container, with
+    /// the content as it was. Scroll offsets and states stay read through
+    /// the content, or every scroll would build that view again.
+    pub(crate) fn finish_recording_dependencies_in_place(
+        &mut self,
+        recording: DependencyRecording,
+    ) -> RecordedDependencies {
+        self.finish_recording(recording, true)
+    }
+
+    fn finish_recording(
+        &mut self,
+        recording: DependencyRecording,
+        in_place: bool,
+    ) -> RecordedDependencies {
         let log = &mut self.dependencies;
         let nested = log.nested.pop().unwrap_or_default();
         let ranges = LogRanges {
@@ -342,7 +379,11 @@ impl App {
         };
         self.entities.close_recording(recording.entities);
         if let Some(parent) = self.dependencies.nested.last_mut() {
-            parent.push(ranges);
+            parent.push(if in_place {
+                ranges.read_in_place()
+            } else {
+                ranges
+            });
         }
         if !self.entities.is_recording() {
             self.dependencies.global_read_log.borrow_mut().clear();
@@ -458,6 +499,18 @@ impl App {
     /// Tells the window, and any recording that is open, that `dependencies`
     /// were read again, as they are when a subtree built from them is reused.
     pub(crate) fn replay_dependencies(&mut self, dependencies: &RenderDependencies) {
+        self.replay(dependencies, false);
+    }
+
+    /// Replays `dependencies` as [`Self::replay_dependencies`] does, with
+    /// the entities and globals in them read by the recording open itself:
+    /// what a scroll layer's content read, which
+    /// [`Self::finish_recording_dependencies_in_place`] recorded so.
+    pub(crate) fn replay_dependencies_in_place(&mut self, dependencies: &RenderDependencies) {
+        self.replay(dependencies, true);
+    }
+
+    fn replay(&mut self, dependencies: &RenderDependencies, in_place: bool) {
         let start = LogRanges {
             entities: self.entities.access_log.len()..0,
             globals: self.dependencies.global_read_log.borrow_mut().len()..0,
@@ -488,7 +541,11 @@ impl App {
                 offset_reads,
             };
             if let Some(open) = self.dependencies.nested.last_mut() {
-                open.push(ranges);
+                open.push(if in_place {
+                    ranges.read_in_place()
+                } else {
+                    ranges
+                });
             }
         }
     }
