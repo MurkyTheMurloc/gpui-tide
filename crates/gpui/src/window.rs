@@ -4019,6 +4019,7 @@ impl Window {
         crate::fast::retained::finish_retained_frame(self);
         self.next_frame.finish(&mut self.rendered_frame);
 
+        crate::fast::focus_phase::record_drawn_entities(self, cx);
         self.invalidator.set_phase(DrawPhase::Focus);
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
@@ -4064,7 +4065,6 @@ impl Window {
         }
 
         debug_assert!(self.rendered_entity_stack.is_empty());
-        self.record_entities_accessed(cx);
         self.reset_cursor_style(cx);
         #[cfg(feature = "profiler")]
         if let Some(tally) = self.debug_frame_overlay.take_tally() {
@@ -4121,7 +4121,7 @@ impl Window {
         arena_scope.exit(&cx.element_arena)
     }
 
-    fn record_entities_accessed(&mut self, cx: &mut App) {
+    pub(crate) fn record_entities_accessed(&mut self, cx: &mut App) {
         let entities = cx.entities.take_accessed();
         let handle = self.handle;
         cx.record_entities_accessed(
