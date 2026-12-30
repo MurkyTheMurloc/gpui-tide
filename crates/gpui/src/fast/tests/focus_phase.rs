@@ -4,8 +4,8 @@
 use std::{cell::Cell, rc::Rc};
 
 use crate::{
-    Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Styled as _, TestAppContext, Window, WindowHandle, div, px,
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, TestAppContext, Window, WindowHandle, div, px,
 };
 
 /// A field that notes in its focus listener that it was focused, and shows
@@ -72,6 +72,10 @@ fn a_view_notified_by_a_focus_listener_is_drawn_again(cx: &mut TestAppContext) {
         shown.get(),
         "the frame after the focus listener shows what it changed"
     );
+    let asks = window
+        .update(cx, |_, window, _| window.asks_for_a_frame())
+        .unwrap();
+    assert!(!asks, "and the window asks for no frame after it");
 }
 
 /// An observer of a view notified in a focus listener hears of it.
@@ -86,4 +90,61 @@ fn an_observer_hears_a_view_notified_by_a_focus_listener(cx: &mut TestAppContext
     });
     focus(cx, window);
     assert_eq!(heard.get(), 1);
+}
+
+/// A view holding, once it is told to, a [`Field`] it creates and focuses
+/// at once.
+struct Host {
+    field: Option<Entity<Field>>,
+}
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().children(self.field.clone())
+    }
+}
+
+/// A field created, drawn and focused in one frame, whose focus listener
+/// notifies it, is drawn again: the listener runs on the first frame that
+/// draws the field, and the window already counts the field as drawn by it.
+#[crate::test]
+fn a_view_drawn_first_in_the_frame_its_focus_listener_notifies_is_drawn_again(
+    cx: &mut TestAppContext,
+) {
+    let window = cx.add_window(|_, _| Host { field: None });
+    window
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.executor().run_until_parked();
+    let shown = Rc::new(Cell::new(false));
+    window
+        .update(cx, |host, window, cx| {
+            let field = cx.new(|cx| {
+                let handle = cx.focus_handle();
+                cx.on_focus(&handle, window, |field: &mut Field, _, cx| {
+                    field.focused = true;
+                    cx.notify();
+                })
+                .detach();
+                Field {
+                    handle,
+                    focused: false,
+                    shown: shown.clone(),
+                }
+            });
+            let handle = field.read(cx).handle.clone();
+            window.focus(&handle, cx);
+            host.field = Some(field);
+            cx.notify();
+        })
+        .unwrap();
+    cx.executor().run_until_parked();
+    assert!(
+        shown.get(),
+        "the frame after the focus listener shows what it changed"
+    );
+    let asks = window
+        .update(cx, |_, window, _| window.asks_for_a_frame())
+        .unwrap();
+    assert!(!asks, "and the window asks for no frame after it");
 }

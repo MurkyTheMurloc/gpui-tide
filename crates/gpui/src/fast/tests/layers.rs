@@ -2611,9 +2611,7 @@ mod decisions {
     /// Whether the window asks for a frame: it is dirty, or something waits
     /// for the next frame.
     fn asks_for_a_frame(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
-        with_window(cx, window, |window, _| {
-            window.invalidator.is_dirty() || !window.next_frame_callbacks.borrow().is_empty()
-        })
+        with_window(cx, window, |window, _| window.asks_for_a_frame())
     }
 
     /// A scroll under a pointer that does not move brings other rows under
@@ -2707,6 +2705,108 @@ mod decisions {
         });
         assert_eq!(frames(cx, window), before + 1, "a frame is drawn");
         assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        assert!(!asks_for_a_frame(cx, window), "and none after it");
+    }
+
+    /// A view drawn cached inside the content of a scroll container.
+    struct Badge(u32);
+
+    impl Render for Badge {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(rgb(self.0))
+        }
+    }
+
+    /// A cached view drawn inside the content of a composited layer keeps
+    /// the window told of its changes: notified while the window is idle
+    /// after a composited frame, it draws a frame, which paints the content
+    /// again.
+    #[crate::test]
+    fn a_cached_view_in_composited_content_draws_a_frame_when_notified(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let badge = cx.new(|_| Badge(0xff0000));
+        let handle = page(cx, false);
+        let window = handle.into();
+        handle
+            .update(cx, |page, _, cx| {
+                let badge = badge.clone();
+                page.extra = Some(Rc::new(move || {
+                    badge
+                        .clone()
+                        .cached(
+                            crate::StyleRefinement::default()
+                                .w(px(200.))
+                                .h(px(ROW_HEIGHT)),
+                        )
+                        .into_any_element()
+                }));
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, window);
+        promote(cx, window);
+        assert_eq!(scroll(cx, window, -20.), Some(Decision::Composite));
+
+        let before = frames(cx, window);
+        badge.update(cx, |badge, cx| {
+            badge.0 = 0x00ff00;
+            cx.notify();
+        });
+        assert_eq!(frames(cx, window), before + 1, "a frame is drawn");
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        assert!(!asks_for_a_frame(cx, window), "and none after it");
+    }
+
+    /// A scroll that brings another row under a still pointer, composited
+    /// over a background the layer cannot be cleared with, which draws the
+    /// layer's content into the frame and drops it, is followed by one frame
+    /// showing the hover: the content drawn was painted with the old one.
+    #[crate::test]
+    fn a_hover_moved_by_a_scroll_composited_over_an_unbakeable_background_is_drawn_again(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = page(cx, false);
+        let window = handle.into();
+        handle
+            .update(cx, |page, _, cx| {
+                page.hover = true;
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, window);
+        promote(cx, window);
+        let before = frames(cx, window);
+        let entity = handle.update(cx, |_, _, cx| cx.entity()).unwrap();
+        // In one frame: the page turns translucent and the wheel scrolls a
+        // row under the pointer, and the layer is made to composite.
+        let dirty = with_window(cx, window, |window, cx| {
+            entity.update(cx, |page, cx| {
+                page.translucent = true;
+                cx.notify();
+            });
+            window.dispatch_event(
+                crate::PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(20.), px(20.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+                    modifiers: Default::default(),
+                    touch_phase: TouchPhase::Moved,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.fast_layers.forced_decision = Some(Decision::Composite);
+            window.draw(cx).clear(cx);
+            window.fast_layers.forced_decision = None;
+            window.invalidator.is_dirty()
+        });
+        assert!(dirty, "the composited frame asks for another");
+        assert_eq!(frames(cx, window), before + 2, "which is drawn");
+        assert!(!asks_for_a_frame(cx, window), "and none after it");
     }
 
     /// A view around the page that sets the text colour the page inherits.
