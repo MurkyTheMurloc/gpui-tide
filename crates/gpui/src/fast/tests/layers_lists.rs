@@ -5042,11 +5042,7 @@ mod beside {
         ListAlignment, ListState, MouseMoveEvent, ParentElement as _, Render, ScrollDelta,
         ScrollEvent, Styled as _, TestAppContext, TouchPhase, Window, canvas, div, point, px, rgb,
     };
-    use std::{
-        cell::{Cell, RefCell},
-        collections::BTreeSet,
-        rc::Rc,
-    };
+    use std::{cell::Cell, rc::Rc};
 
     /// A colour the rows paint with.
     struct Tint(u32);
@@ -5066,16 +5062,15 @@ mod beside {
         List,
     }
 
-    /// What the rows painted: the tint, and the rows painted hovered.
+    /// What the rows painted: the tint.
     #[derive(Clone, Default)]
     struct Painted {
         tint: Rc<Cell<u32>>,
-        hovered: Rc<RefCell<BTreeSet<usize>>>,
     }
 
     /// A row: painted in the tint, read as the row renders, and over it
     /// green where its hitbox is hovered.
-    fn row(ix: usize, tint: &Entity<Tint>, painted: &Painted, cx: &App) -> AnyElement {
+    fn row(tint: &Entity<Tint>, painted: &Painted, cx: &App) -> AnyElement {
         let color = tint.read(cx).0;
         let painted = painted.clone();
         div()
@@ -5088,10 +5083,7 @@ mod beside {
                         painted.tint.set(color);
                         window.paint_quad(crate::fill(bounds, rgb(color)));
                         if hitbox.is_hovered(window) {
-                            painted.hovered.borrow_mut().insert(ix);
                             window.paint_quad(crate::fill(bounds, rgb(0x00ff00)));
-                        } else {
-                            painted.hovered.borrow_mut().remove(&ix);
                         }
                     },
                 )
@@ -5118,20 +5110,18 @@ mod beside {
                     "list",
                     40,
                     cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-                        range
-                            .map(|ix| row(ix, &tint, &painted, cx))
-                            .collect::<Vec<_>>()
+                        range.map(|_| row(&tint, &painted, cx)).collect::<Vec<_>>()
                     }),
                 )
                 .w(px(VIEWPORT_WIDTH))
                 .h(px(VIEWPORT_HEIGHT))
                 .into_any_element(),
-                Kind::List => crate::list(self.state.clone(), move |ix, _, cx| {
-                    row(ix, &tint, &painted, cx)
-                })
-                .w(px(VIEWPORT_WIDTH))
-                .h(px(VIEWPORT_HEIGHT))
-                .into_any_element(),
+                Kind::List => {
+                    crate::list(self.state.clone(), move |_, _, cx| row(&tint, &painted, cx))
+                        .w(px(VIEWPORT_WIDTH))
+                        .h(px(VIEWPORT_HEIGHT))
+                        .into_any_element()
+                }
             };
             div().child(list).child(self.counter.clone())
         }
