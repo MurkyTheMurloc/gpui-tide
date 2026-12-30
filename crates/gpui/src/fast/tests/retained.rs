@@ -2988,6 +2988,11 @@ fn a_view_in_a_cached_view_drawn_around_another_is_drawn_again_when_notified() {
         before[3] + 1,
         "the second cell is drawn again"
     );
+    let asks = nested
+        .window
+        .update(&mut nested.cx, |_, window, _| window.asks_for_a_frame())
+        .unwrap();
+    assert!(!asks, "and the window asks for no frame after it");
 }
 
 /// A model a [`TintedCell`] reads only as it is painted.

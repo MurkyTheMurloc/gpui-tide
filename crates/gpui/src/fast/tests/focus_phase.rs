@@ -90,6 +90,10 @@ fn an_observer_hears_a_view_notified_by_a_focus_listener(cx: &mut TestAppContext
     });
     focus(cx, window);
     assert_eq!(heard.get(), 1);
+    let asks = window
+        .update(cx, |_, window, _| window.asks_for_a_frame())
+        .unwrap();
+    assert!(!asks, "and the window asks for no frame after it");
 }
 
 /// A view holding, once it is told to, a [`Field`] it creates and focuses
