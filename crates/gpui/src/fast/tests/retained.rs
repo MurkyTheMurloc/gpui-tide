@@ -2955,3 +2955,37 @@ fn a_cached_view_is_built_again_unless_only_cached_views_in_it_changed() {
     );
     nested.assert_full_redraw_draws(&drawn);
 }
+
+/// A cached view drawn from last frame around a notified cached view in it,
+/// in a frame that builds the view around it again, keeps its window told of
+/// what it read: a view in it that the frame did not build, notified later,
+/// is drawn again by the frame the window draws for it, with no frame drawn
+/// by hand.
+#[test]
+fn a_view_in_a_cached_view_drawn_around_another_is_drawn_again_when_notified() {
+    let mut nested = Nested::new();
+    let [first, second] = nested.cells.clone();
+    let before = nested.builds();
+    nested
+        .window
+        .update(&mut nested.cx, |_, _, cx| {
+            cx.notify();
+            first.update(cx, |swatch, cx| {
+                swatch.red = true;
+                cx.notify();
+            });
+        })
+        .unwrap();
+    assert_eq!(
+        nested.builds()[..4],
+        [before[0], before[1], before[2] + 1, before[3]],
+        "the shell and the panel were drawn around the first cell"
+    );
+
+    nested.paint(&second, true);
+    assert_eq!(
+        nested.builds()[3],
+        before[3] + 1,
+        "the second cell is drawn again"
+    );
+}

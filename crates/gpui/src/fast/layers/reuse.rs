@@ -124,6 +124,24 @@ pub(crate) fn carry_prepaint_records(
     start..window.prepaint_index()
 }
 
+/// Reads again what the content of the layer of the container `id` read
+/// when it was painted, and the views drawn in it, on a frame that
+/// composites it without prepainting or painting it: so that the window
+/// keeps tracking them and their changes still draw a frame, as a list's
+/// layer does for its rows (`lists::keep_reads`).
+pub(crate) fn carry_reads(window: &Window, cx: &mut App, id: &GlobalElementId) {
+    let Some(record) = window
+        .fast_layers
+        .layers
+        .get(id)
+        .and_then(|layer| layer.record.as_ref())
+    else {
+        return;
+    };
+    cx.replay_dependencies(&record.dependencies);
+    cx.entities.extend_accessed_recorded(record.views.iter());
+}
+
 /// Carries the paint records of the content of the layer of the container
 /// `id` into the frame being drawn, where painting the content would add
 /// them: what [`carry_prepaint`] carried the prepaint records of.

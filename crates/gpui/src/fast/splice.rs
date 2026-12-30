@@ -567,6 +567,10 @@ impl Window {
             .into_iter()
             .map(|gap| self.cached_gap(gap, cx))
             .collect::<Option<Vec<_>>>()?;
+        // As in `splice_layout`: what the view read is read again, or the
+        // window stops tracking what it and the views copied in it read, and
+        // their notifications no longer reach it.
+        cx.replay_dependencies(&self.rendered_frame.retained.records[previous].dependencies);
         Some(Splice {
             previous,
             entity_updates,

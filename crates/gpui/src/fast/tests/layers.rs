@@ -2577,7 +2577,10 @@ mod decisions {
             .unwrap();
         draw(cx, window);
         promote(cx, window);
-        assert_eq!(scroll(cx, window, -20.), Some(Decision::Composite));
+        // The wheel brings another row under the pointer: the composited
+        // frame is followed by one painting the layer with that hover (see
+        // the test below).
+        scroll(cx, window, -20.);
         frame_after(cx, window, |cx| {
             with_window(cx, window, |window, cx| {
                 window.dispatch_event(
@@ -2590,6 +2593,119 @@ mod decisions {
                 );
             })
         });
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+    }
+
+    /// The number of frames the window has drawn.
+    fn frames(cx: &mut TestAppContext, window: AnyWindowHandle) -> u64 {
+        with_window(cx, window, |window, _| window.fast_layers.frame)
+    }
+
+    /// The number of frames that painted a layer's content into it again.
+    fn repainted(cx: &mut TestAppContext, window: AnyWindowHandle) -> u64 {
+        with_window(cx, window, |window, _| {
+            window.layout_stats().layer_frames_repainted
+        })
+    }
+
+    /// Whether the window asks for a frame: it is dirty, or something waits
+    /// for the next frame.
+    fn asks_for_a_frame(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+        with_window(cx, window, |window, _| {
+            window.invalidator.is_dirty() || !window.next_frame_callbacks.borrow().is_empty()
+        })
+    }
+
+    /// A scroll under a pointer that does not move brings other rows under
+    /// it than those the composited layer shows hovered, which the frame
+    /// finds out only once it hit tests the pointer after prepaint. The
+    /// window asks for one more frame, drawn as the test app draws a dirty
+    /// window, which paints the layer with the hover the pointer gives now,
+    /// and for none after it.
+    #[crate::test]
+    fn a_scroll_under_a_still_pointer_is_followed_by_one_frame_showing_its_hover(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = page(cx, false);
+        let window = handle.into();
+        handle
+            .update(cx, |page, _, cx| {
+                page.hover = true;
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, window);
+        // The wheel scrolls under the pointer, over the rows.
+        promote(cx, window);
+        let (frames_before, repainted_before) = (frames(cx, window), repainted(cx, window));
+        scroll(cx, window, -20.);
+
+        assert_eq!(
+            frames(cx, window),
+            frames_before + 2,
+            "one frame follows the one the scroll drew"
+        );
+        assert_eq!(
+            repainted(cx, window),
+            repainted_before + 1,
+            "the scroll composites the layer, the frame after it paints it again"
+        );
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        assert!(!asks_for_a_frame(cx, window), "and none after it");
+        let id = scroller_id(cx, window);
+        let shown = with_window(cx, window, |window, _| {
+            let record = window.fast_layers.layers[&id].record.as_ref();
+            record.is_some_and(|record| window.hovers_unchanged(&record.hovers))
+        });
+        assert!(shown, "the layer shows the rows hovered as they are now");
+    }
+
+    /// A model the content of a scroll container reads only as it is
+    /// painted, and nothing around it.
+    struct Tint(u32);
+
+    /// What the content of a composited layer read keeps the window told of
+    /// its changes: a model the content reads only as it is painted, changed
+    /// while the window is idle after a composited frame, draws a frame,
+    /// which paints the content again.
+    #[crate::test]
+    fn a_model_composited_content_read_draws_a_frame_when_it_changes(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let tint = cx.new(|_| Tint(0xff0000));
+        let handle = page(cx, false);
+        let window = handle.into();
+        handle
+            .update(cx, |page, _, cx| {
+                let tint = tint.clone();
+                page.extra = Some(Rc::new(move || {
+                    let tint = tint.clone();
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            window.paint_quad(crate::fill(bounds, rgb(tint.read(cx).0)));
+                        },
+                    )
+                    .h(px(ROW_HEIGHT))
+                    .into_any_element()
+                }));
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, window);
+        promote(cx, window);
+        assert_eq!(scroll(cx, window, -20.), Some(Decision::Composite));
+
+        let before = frames(cx, window);
+        tint.update(cx, |tint, cx| {
+            tint.0 = 0x00ff00;
+            cx.notify();
+        });
+        assert_eq!(frames(cx, window), before + 1, "a frame is drawn");
         assert_eq!(decision(cx, window), Some(Decision::Repaint));
     }
 
