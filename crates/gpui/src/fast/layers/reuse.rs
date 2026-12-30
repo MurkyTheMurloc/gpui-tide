@@ -125,12 +125,15 @@ pub(crate) fn carry_prepaint_records(
 }
 
 /// Reads again what the content of the layer of the container `id` read
-/// when it was painted, and the views drawn in it, on a frame that
-/// composites it without prepainting or painting it: so that the window
-/// keeps tracking them and their changes still draw a frame, as a list's
-/// layer does for its rows (`lists::keep_reads`). Read in place, as
-/// painting the content reads them: see
-/// [`App::finish_recording_dependencies_in_place`].
+/// when it was prepainted and painted, on a frame that composites it
+/// without prepainting or painting it: so that the window keeps tracking
+/// them and their changes still draw a frame, as a list's layer does for
+/// its rows (`lists::keep_reads`). Read in place, as painting the content
+/// reads them: see [`App::finish_recording_dependencies_in_place`]. The
+/// views drawn in the content are not read here: they render as the view
+/// holding the container lays out, and a frame that composites the layer
+/// lays them out from their kept layouts, which reads again what they
+/// read, them included (`reuse_kept_layout`), or renders them.
 pub(crate) fn carry_reads(window: &Window, cx: &mut App, id: &GlobalElementId) {
     let Some(record) = window
         .fast_layers
@@ -141,7 +144,6 @@ pub(crate) fn carry_reads(window: &Window, cx: &mut App, id: &GlobalElementId) {
         return;
     };
     cx.replay_dependencies_in_place(&record.dependencies);
-    cx.entities.extend_accessed_recorded(record.views.iter());
 }
 
 /// Carries the paint records of the content of the layer of the container
