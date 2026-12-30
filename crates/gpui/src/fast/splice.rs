@@ -1107,6 +1107,22 @@ impl Window {
         self.reuse_paint(cursor..paint_range.end);
         let end = self.paint_index();
 
+        // What the gaps read as they were painted is this view's too, as it
+        // would be had the view been painted: `splice_prepaint` took in only
+        // what they read up to their prepaint.
+        let target = &self.next_frame.retained;
+        let mut dependencies = target.records[*index].dependencies.clone();
+        for gap in gaps.iter() {
+            let gap_id = &self.rendered_frame.retained.records[gap.record].id;
+            if let Some(&gap_index) = target.by_id.get(gap_id) {
+                dependencies = dependencies.union(&target.records[gap_index].dependencies);
+            }
+        }
+        if !dependencies.shares_entities_with(&target.records[*index].dependencies) {
+            dependencies = dependencies.without_released_entities(cx);
+        }
+        self.next_frame.retained.records[*index].dependencies = dependencies;
+
         // The records copied along with it land where their stretch did.
         let mut copied_hovers: Vec<(HitboxId, bool)> = Vec::new();
         for &(copy, segment) in copied.iter() {
