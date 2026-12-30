@@ -1296,6 +1296,13 @@ pub(crate) fn begin_deferred_prepaint(
             .iter()
             .map(|&index| window.next_frame.retained.id(index).clone()),
     );
+    // Open while it is prepainted, so that what it defers in turn is theirs
+    // too: it is drawn after them, when they are closed.
+    window
+        .next_frame
+        .retained
+        .open
+        .extend(enclosing.0.iter().copied());
     Some(DeferredRetainedRecording {
         enclosing,
         dependencies: cx.begin_recording_dependencies(),
@@ -1344,6 +1351,11 @@ pub(crate) fn finish_deferred(
     let dependencies = cx.finish_recording_dependencies(recording.dependencies);
     window.retained_state.subtree_stack.clear();
     let enclosing = &recording.enclosing.0;
+    // A prepaint, which `begin_deferred_prepaint` opened them for.
+    if recording.hovers_start.is_none() {
+        let open = &mut window.next_frame.retained.open;
+        open.truncate(open.len().saturating_sub(enclosing.len()));
+    }
     window
         .next_frame
         .retained
