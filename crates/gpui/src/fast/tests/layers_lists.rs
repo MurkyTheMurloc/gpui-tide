@@ -5280,4 +5280,130 @@ mod beside {
         }
         a_model_rows_read_is_drawn_when_a_view_beside_changes(cx, Kind::List);
     }
+
+    /// The row a [`MeasuredPage`] measures: a view as tall as it says.
+    struct Sizer(f32);
+
+    impl Render for Sizer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(VIEWPORT_WIDTH)).h(px(self.0))
+        }
+    }
+
+    /// A page whose uniform list takes its row height from its last row, a
+    /// [`Sizer`] far below the rows the layer holds; the other rows record
+    /// the height they are painted with. A [`Counter`] is below the list.
+    struct MeasuredPage {
+        sizer: Entity<Sizer>,
+        counter: Entity<Counter>,
+        height: Rc<Cell<f32>>,
+    }
+
+    impl Render for MeasuredPage {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (sizer, height) = (self.sizer.clone(), self.height.clone());
+            let list = crate::uniform_list(
+                "list",
+                40,
+                cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+                    range
+                        .map(|ix| {
+                            if ix == 39 {
+                                return sizer.clone().into_any_element();
+                            }
+                            let height = height.clone();
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, _, _| {
+                                    height.set(f32::from(bounds.size.height));
+                                },
+                            )
+                            .w(px(VIEWPORT_WIDTH))
+                            .h_full()
+                            .into_any_element()
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .with_width_from_item(Some(39))
+            .w(px(VIEWPORT_WIDTH))
+            .h(px(VIEWPORT_HEIGHT));
+            div().child(list).child(self.counter.clone())
+        }
+    }
+
+    /// A window holding a [`MeasuredPage`].
+    struct MeasuredRoot {
+        page: Entity<MeasuredPage>,
+    }
+
+    impl Render for MeasuredRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(rgb(0xffffff)).child(self.page.clone())
+        }
+    }
+
+    /// Opens a [`MeasuredPage`], composites its list once if `promote`, and
+    /// changes the measured row's height and the counter in one update.
+    fn a_measured_row_view_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+        promote: bool,
+    ) {
+        let window = cx.add_window(|_, cx| MeasuredRoot {
+            page: cx.new(|cx| MeasuredPage {
+                sizer: cx.new(|_| Sizer(ROW_HEIGHT)),
+                counter: cx.new(|_| Counter(0)),
+                height: Rc::default(),
+            }),
+        });
+        let page = window.update(cx, |root, _, _| root.page.clone()).unwrap();
+        let window: AnyWindowHandle = window.into();
+        draw(cx, window);
+        draw(cx, window);
+        if promote {
+            move_pointer(cx, window, 300.);
+            composite(cx, window);
+        }
+        let (sizer, counter, height) = page.update(cx, |page, _| {
+            (
+                page.sizer.clone(),
+                page.counter.clone(),
+                page.height.clone(),
+            )
+        });
+        assert_eq!(height.get(), ROW_HEIGHT);
+
+        cx.update(|cx| {
+            counter.update(cx, |counter, cx| {
+                counter.0 = 0x0000ff;
+                cx.notify();
+            });
+            sizer.update(cx, |sizer, cx| {
+                sizer.0 = 30.;
+                cx.notify();
+            });
+        });
+        draw_asked_frames(cx, window);
+        assert_eq!(
+            height.get(),
+            30.,
+            "the rows take the measured row's new height"
+        );
+        assert!(!with_window(cx, window, |window, _| window.asks_for_a_frame()));
+    }
+
+    #[crate::test]
+    fn a_measured_row_view_is_drawn_when_a_view_beside_the_list_changes(cx: &mut TestAppContext) {
+        a_measured_row_view_is_drawn_when_a_view_beside_changes(cx, false);
+    }
+
+    #[crate::test]
+    fn a_measured_row_view_the_layer_does_not_hold_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_measured_row_view_is_drawn_when_a_view_beside_changes(cx, true);
+    }
 }

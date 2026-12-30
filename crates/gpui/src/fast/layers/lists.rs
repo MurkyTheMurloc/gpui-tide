@@ -315,6 +315,10 @@ struct Measured {
     size: Size<Pixels>,
     rem_size: Pixels,
     text_style: TextStyle,
+    /// What measuring the item read, the view holding the list aside: the
+    /// item is not one of the rows the layer holds, so the layer's record
+    /// does not hold it.
+    dependencies: RenderDependencies,
 }
 
 /// The rows a list renders into its layer this frame.
@@ -790,6 +794,26 @@ fn foretold_hit_test(
     hit
 }
 
+/// Lays out a uniform list's measured item, leaving what it reads to the
+/// view drawing the list as read by that view itself. The item is drawn
+/// only to be measured, never prepainted, so a view in it keeps no record
+/// and no dispatch node the view around could be drawn from last frame
+/// around: a change to what it reads builds that view again, also when a
+/// view beside the list changes in the same update.
+pub(crate) fn lay_out_measured<R>(
+    window: &mut Window,
+    cx: &mut App,
+    lay_out: impl FnOnce(&mut Window, &mut App) -> R,
+) -> R {
+    if !cx.entities.is_recording() {
+        return lay_out(window, cx);
+    }
+    let recording = cx.begin_recording_dependencies();
+    let laid_out = lay_out(window, cx);
+    cx.finish_recording_dependencies_in_place(recording);
+    laid_out
+}
+
 /// The size of a uniform list's measured item: `measure`d, unless the
 /// frame only scrolls the list's layer, whose content, the measured item
 /// included, is then as it was (spec §8).
@@ -811,7 +835,12 @@ pub(crate) fn measure_item(
     if let Some(size) = kept_item_size(window, cx, id) {
         return size;
     }
+    let recording = cx.begin_recording_dependencies();
     let size = measure(window, cx);
+    let dependencies = without_owner(
+        window,
+        cx.finish_recording_dependencies_in_place(recording).all,
+    );
     let rem_size = window.rem_size();
     let text_style = window.text_style();
     if let Some(layer) = window.fast_layers.layers.get_mut(id) {
@@ -819,13 +848,14 @@ pub(crate) fn measure_item(
             size,
             rem_size,
             text_style,
+            dependencies,
         });
     }
     size
 }
 
 /// The measured item's size as the layer of the list `id` keeps it, if the
-/// frame only scrolls the layer.
+/// frame only scrolls the layer and nothing the item read changed.
 fn kept_item_size(window: &Window, cx: &App, id: &GlobalElementId) -> Option<Size<Pixels>> {
     if paint::inside_layer(window) || !list_layers_active(window, cx) {
         return None;
@@ -836,6 +866,7 @@ fn kept_item_size(window: &Window, cx: &App, id: &GlobalElementId) -> Option<Siz
     if !layer.rows.list
         || measured.rem_size != window.rem_size()
         || measured.text_style != window.text_style()
+        || invalidate::changed(window, cx, &measured.dependencies, None)
     {
         return None;
     }
