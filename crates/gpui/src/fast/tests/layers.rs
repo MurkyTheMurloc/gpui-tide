@@ -2889,13 +2889,14 @@ mod decisions {
     /// y 20 of the window, whose content begins with a strip painted in the
     /// colour of `tint`, read only as it is painted, or only as it is
     /// prepainted if `tint_read_in_prepaint`, and a [`Counter`] below the
-    /// container.
+    /// container, and `extra`, if any, after the strip.
     struct CardPage {
         handle: ScrollHandle,
         tint: Entity<Tint>,
         tint_read_in_prepaint: bool,
         painted: Rc<Cell<u32>>,
         counter: Entity<Counter>,
+        extra: Option<Rc<dyn Fn() -> AnyElement>>,
     }
 
     impl Render for CardPage {
@@ -2941,6 +2942,7 @@ mod decisions {
                         .w(px(200.))
                         .h(px(100.))
                         .child(strip)
+                        .children(self.extra.as_ref().map(|extra| extra()))
                         .children(rows),
                 )
                 .child(self.counter.clone())
@@ -2977,6 +2979,7 @@ mod decisions {
                     tint_read_in_prepaint: false,
                     painted: Rc::default(),
                     counter,
+                    extra: None,
                 }),
             }
         });
@@ -3239,6 +3242,345 @@ mod decisions {
             return;
         }
         a_model_the_content_reads_is_drawn_when_a_view_beside_changes(cx, false, true);
+    }
+
+    /// A [`Card`] whose page draws `extra` in the content of its
+    /// container, after the strip, drawn once with the pointer outside.
+    fn card_with(
+        cx: &mut TestAppContext,
+        extra: impl Fn() -> AnyElement + 'static,
+    ) -> (AnyWindowHandle, Entity<CardPage>) {
+        let (handle, page) = card(cx, point(px(300.), px(300.)));
+        let window = handle.into();
+        frame_after(cx, window, |cx| {
+            page.update(cx, |page, cx| {
+                page.extra = Some(Rc::new(extra));
+                cx.notify();
+            })
+        });
+        (window, page)
+    }
+
+    /// Changes `change` and the [`Counter`] beside the page's container in
+    /// one update, and draws the frames that follow.
+    fn change_beside(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        page: &Entity<CardPage>,
+        change: impl FnOnce(&mut App),
+    ) {
+        let counter = page.update(cx, |page, _| page.counter.clone());
+        cx.update(|cx| {
+            counter.update(cx, |counter, cx| {
+                counter.0 = 0x0000ff;
+                cx.notify();
+            });
+            change(cx);
+        });
+        draw_asked_frames(cx, window);
+    }
+
+    /// The scroll offset another container is scrolled to, read by the
+    /// content of a layer as it is painted, changed in the update that
+    /// changes a view beside the container, is drawn. `composited` sets
+    /// whether the last frame before composited the layer or painted it.
+    fn an_offset_the_content_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+        composited: bool,
+    ) {
+        let other = ScrollHandle::new();
+        let seen: Rc<Cell<f32>> = Rc::new(Cell::new(-1.));
+        let (window, page) = card_with(cx, {
+            let (other, seen) = (other.clone(), seen.clone());
+            move || {
+                let (other, seen) = (other.clone(), seen.clone());
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, _, _| seen.set(f32::from(other.offset().y)),
+                )
+                .w(px(200.))
+                .h(px(ROW_HEIGHT))
+                .into_any_element()
+            }
+        });
+        assert_eq!(scroll_page(cx, window, &page, -10.), Some(Decision::Bypass));
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Repaint)
+        );
+        if composited {
+            assert_eq!(
+                scroll_page(cx, window, &page, -10.),
+                Some(Decision::Composite)
+            );
+        }
+        assert!(!asks_for_a_frame(cx, window));
+        assert_eq!(seen.get(), 0.);
+
+        change_beside(cx, window, &page, |_| {
+            other.set_offset(point(px(0.), px(-30.)));
+        });
+        assert_eq!(
+            seen.get(),
+            -30.,
+            "the content is painted with the new offset"
+        );
+        assert!(
+            !asks_for_a_frame(cx, window),
+            "and no frame is asked for after"
+        );
+    }
+
+    #[crate::test]
+    fn an_offset_composited_content_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        an_offset_the_content_reads_is_drawn_when_a_view_beside_changes(cx, true);
+    }
+
+    #[crate::test]
+    fn an_offset_repainted_content_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        an_offset_the_content_reads_is_drawn_when_a_view_beside_changes(cx, false);
+    }
+
+    /// A view drawn cached in the content of a layer, holding a scroll
+    /// container of its own, which paints where its content is.
+    struct Inner {
+        handle: ScrollHandle,
+        seen: Rc<Cell<f32>>,
+    }
+
+    impl Render for Inner {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let seen = self.seen.clone();
+            div()
+                .id("inner")
+                .overflow_y_scroll()
+                .track_scroll(&self.handle)
+                .w(px(200.))
+                .h(px(ROW_HEIGHT))
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, _, _| seen.set(f32::from(bounds.origin.y)),
+                    )
+                    .w(px(200.))
+                    .h(px(5. * ROW_HEIGHT)),
+                )
+        }
+    }
+
+    /// A cached view in the content of a layer, scrolled in the update that
+    /// changes a view beside the container, is drawn scrolled.
+    /// `composited` as above.
+    fn a_container_in_a_cached_view_in_the_content_scrolled_with_a_view_beside_is_drawn(
+        cx: &mut TestAppContext,
+        composited: bool,
+    ) {
+        let handle = ScrollHandle::new();
+        let seen: Rc<Cell<f32>> = Rc::new(Cell::new(0.));
+        let inner = cx.new(|_| Inner {
+            handle: handle.clone(),
+            seen: seen.clone(),
+        });
+        let (window, page) = card_with(cx, move || {
+            inner
+                .clone()
+                .cached(
+                    crate::StyleRefinement::default()
+                        .w(px(200.))
+                        .h(px(ROW_HEIGHT)),
+                )
+                .into_any_element()
+        });
+        assert_eq!(scroll_page(cx, window, &page, -10.), Some(Decision::Bypass));
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Repaint)
+        );
+        if composited {
+            assert_eq!(
+                scroll_page(cx, window, &page, -10.),
+                Some(Decision::Composite)
+            );
+        }
+        assert!(!asks_for_a_frame(cx, window));
+
+        change_beside(cx, window, &page, |_| {
+            handle.set_offset(point(px(0.), px(-15.)));
+        });
+        // Below the header and the strip, where the page's container and
+        // the inner one scrolled it.
+        let scrolled = page.update(cx, |page, _| f32::from(page.handle.offset().y));
+        assert_eq!(
+            seen.get(),
+            2. * ROW_HEIGHT + scrolled - 15.,
+            "the inner content is painted scrolled"
+        );
+        assert!(
+            !asks_for_a_frame(cx, window),
+            "and no frame is asked for after"
+        );
+    }
+
+    #[crate::test]
+    fn a_container_in_a_cached_view_in_composited_content_scrolled_with_a_view_beside_is_drawn(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_container_in_a_cached_view_in_the_content_scrolled_with_a_view_beside_is_drawn(cx, true);
+    }
+
+    #[crate::test]
+    fn a_container_in_a_cached_view_in_repainted_content_scrolled_with_a_view_beside_is_drawn(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_container_in_a_cached_view_in_the_content_scrolled_with_a_view_beside_is_drawn(cx, false);
+    }
+
+    /// A view drawn, not cached, in the content of a layer, which paints
+    /// the colour it renders with: its own, or `tint`'s if it has one, or
+    /// `source`'s, something it renders from that no entity holds.
+    struct Shown {
+        color: u32,
+        tint: Option<Entity<Tint>>,
+        source: Rc<Cell<u32>>,
+        painted: Rc<Cell<u32>>,
+    }
+
+    impl Render for Shown {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let color = match &self.tint {
+                Some(tint) => tint.read(cx).0,
+                None if self.source.get() != 0 => self.source.get(),
+                None => self.color,
+            };
+            let painted = self.painted.clone();
+            canvas(|_, _, _| {}, move |_, _, _, _| painted.set(color))
+                .w(px(200.))
+                .h(px(ROW_HEIGHT))
+        }
+    }
+
+    /// How a [`Shown`] in the content is changed with the view beside.
+    #[derive(Clone, Copy)]
+    enum ShownChange {
+        /// Its own colour, updated and notified.
+        Own,
+        /// The colour of the model it reads as it renders.
+        Model,
+        /// What it renders from, which no entity holds, and a notification.
+        NotifiedOnly,
+    }
+
+    /// A [`Shown`] in the content of a layer, drawn again in a frame that
+    /// repaints the layer and then in one that composites it, is drawn as
+    /// `change` changes it in the update that changes a view beside the
+    /// container.
+    fn a_view_in_the_content_is_drawn_when_changed_with_a_view_beside(
+        cx: &mut TestAppContext,
+        change: ShownChange,
+    ) {
+        let tint = cx.new(|_| Tint(0xff0000));
+        let painted: Rc<Cell<u32>> = Rc::default();
+        let source: Rc<Cell<u32>> = Rc::default();
+        let shown = cx.new(|_| Shown {
+            color: 0xff0000,
+            tint: matches!(change, ShownChange::Model).then(|| tint.clone()),
+            source: source.clone(),
+            painted: painted.clone(),
+        });
+        let (window, page) = card_with(cx, {
+            let shown = shown.clone();
+            move || {
+                div()
+                    .w(px(200.))
+                    .h(px(ROW_HEIGHT))
+                    .child(shown.clone())
+                    .into_any_element()
+            }
+        });
+        assert_eq!(scroll_page(cx, window, &page, -10.), Some(Decision::Bypass));
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Repaint)
+        );
+        // Drawn again while the layer repaints, laid out outside its
+        // recording.
+        frame_after(cx, window, |cx| {
+            shown.update(cx, |shown, cx| {
+                shown.color = 0xfe0000;
+                cx.notify();
+            })
+        });
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Composite)
+        );
+        assert!(!asks_for_a_frame(cx, window));
+
+        change_beside(cx, window, &page, |cx| match change {
+            ShownChange::Own => shown.update(cx, |shown, cx| {
+                shown.color = 0x00ff00;
+                cx.notify();
+            }),
+            ShownChange::Model => tint.update(cx, |tint, cx| {
+                tint.0 = 0x00ff00;
+                cx.notify();
+            }),
+            ShownChange::NotifiedOnly => {
+                source.set(0x00ff00);
+                cx.notify(shown.entity_id());
+            }
+        });
+        assert_eq!(painted.get(), 0x00ff00, "the view is drawn as it changed");
+        assert!(
+            !asks_for_a_frame(cx, window),
+            "and no frame is asked for after"
+        );
+    }
+
+    #[crate::test]
+    fn a_view_in_composited_content_updated_with_a_view_beside_is_drawn(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_view_in_the_content_is_drawn_when_changed_with_a_view_beside(cx, ShownChange::Own);
+    }
+
+    #[crate::test]
+    fn a_model_a_view_in_composited_content_renders_from_is_drawn_with_a_view_beside(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_view_in_the_content_is_drawn_when_changed_with_a_view_beside(cx, ShownChange::Model);
+    }
+
+    #[crate::test]
+    fn a_view_in_composited_content_notified_with_a_view_beside_is_drawn(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_view_in_the_content_is_drawn_when_changed_with_a_view_beside(
+            cx,
+            ShownChange::NotifiedOnly,
+        );
     }
 
     /// A view around the page that sets the text colour the page inherits.
