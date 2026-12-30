@@ -144,19 +144,6 @@ struct LogRanges {
     offset_reads: Range<usize>,
 }
 
-impl LogRanges {
-    /// These stretches as a recording they are nested in reads the entities
-    /// and globals in them itself: only the states and scroll offsets stay
-    /// read through what is nested.
-    fn read_in_place(self) -> Self {
-        LogRanges {
-            entities: self.entities.start..self.entities.start,
-            globals: self.globals.start..self.globals.start,
-            ..self
-        }
-    }
-}
-
 impl AppDependencies {
     /// Stamps a change to the global of type `global_type`.
     pub(crate) fn global_changed(&mut self, global_type: TypeId) {
@@ -288,14 +275,16 @@ impl App {
     }
 
     /// Ends `recording` as [`Self::finish_recording_dependencies`] does, but
-    /// leaves the entities and globals read while it was open to the
-    /// recording it is nested in as read by that one itself: for a scroll
-    /// layer's content, which the view holding the container draws with it,
-    /// never drawing it from last frame around another view. A change to
-    /// what the content reads then builds that view again rather than
-    /// drawing it from last frame around a view beside the container, with
-    /// the content as it was. Scroll offsets and states stay read through
-    /// the content, or every scroll would build that view again.
+    /// leaves what was read while it was open to the recording it is nested
+    /// in as read by that one itself: for a scroll layer's content, which
+    /// the view holding the container draws with it, never drawing it from
+    /// last frame around another view, as nothing in it keeps a record of
+    /// its own. A change to what the content reads then builds that view
+    /// again rather than drawing it from last frame around a view beside
+    /// the container, with the content as it was. That view's own scroll
+    /// handle is its own read already, as it lays the container out, and
+    /// whether a scroll can composite the layer is judged by what its
+    /// render read alone (`invalidate::owner_change`).
     pub(crate) fn finish_recording_dependencies_in_place(
         &mut self,
         recording: DependencyRecording,
@@ -378,12 +367,8 @@ impl App {
             (states, own_states)
         };
         self.entities.close_recording(recording.entities);
-        if let Some(parent) = self.dependencies.nested.last_mut() {
-            parent.push(if in_place {
-                ranges.read_in_place()
-            } else {
-                ranges
-            });
+        if !in_place && let Some(parent) = self.dependencies.nested.last_mut() {
+            parent.push(ranges);
         }
         if !self.entities.is_recording() {
             self.dependencies.global_read_log.borrow_mut().clear();
@@ -502,10 +487,9 @@ impl App {
         self.replay(dependencies, false);
     }
 
-    /// Replays `dependencies` as [`Self::replay_dependencies`] does, with
-    /// the entities and globals in them read by the recording open itself:
-    /// what a scroll layer's content read, which
-    /// [`Self::finish_recording_dependencies_in_place`] recorded so.
+    /// Replays `dependencies` as [`Self::replay_dependencies`] does, as read
+    /// by the recording open itself: what a scroll layer's content read,
+    /// which [`Self::finish_recording_dependencies_in_place`] recorded so.
     pub(crate) fn replay_dependencies_in_place(&mut self, dependencies: &RenderDependencies) {
         self.replay(dependencies, true);
     }
@@ -540,12 +524,8 @@ impl App {
                 states: start.states.start..self.dependencies.state_read_log.borrow_mut().len(),
                 offset_reads,
             };
-            if let Some(open) = self.dependencies.nested.last_mut() {
-                open.push(if in_place {
-                    ranges.read_in_place()
-                } else {
-                    ranges
-                });
+            if !in_place && let Some(open) = self.dependencies.nested.last_mut() {
+                open.push(ranges);
             }
         }
     }
