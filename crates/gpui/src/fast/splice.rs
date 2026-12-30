@@ -370,7 +370,7 @@ impl Window {
             }
             index += nested.nested + 1;
         }
-        if gaps.is_empty() {
+        if gaps.is_empty() || dirty_without_record(self, entity, previous) {
             return None;
         }
 
@@ -545,7 +545,7 @@ impl Window {
             }
             index += nested.nested + 1;
         }
-        if gaps.is_empty() {
+        if gaps.is_empty() || dirty_without_record(self, entity, previous) {
             return None;
         }
         // As in `splice_layout`: deferred draws outside the gaps could replay
@@ -1285,6 +1285,27 @@ fn copy_record(
 
 /// The entity of the view whose element has the id `id`.
 #[inline(always)]
+/// Whether a view drawn inside the view `entity`, whose record last frame
+/// is `previous`, is dirty without a record of its own among those nested
+/// in it, as a view drawn in a layer's content is: it can be built again
+/// only with the view, never as a gap the view is drawn from last frame
+/// around.
+fn dirty_without_record(window: &Window, entity: EntityId, previous: usize) -> bool {
+    let records = &window.rendered_frame.retained.records;
+    let nested = &records[previous + 1..=previous + records[previous].nested];
+    window.dirty_views.iter().any(|view| {
+        *view != entity
+            && window
+                .rendered_frame
+                .dispatch_tree
+                .view_path_reversed(*view)
+                .any(|around| around == entity)
+            && !nested
+                .iter()
+                .any(|record| view_entity(&record.id) == Some(*view))
+    })
+}
+
 pub(crate) fn view_entity(id: &GlobalElementId) -> Option<EntityId> {
     match id.ids.last()? {
         ElementId::View(entity) => Some(*entity),

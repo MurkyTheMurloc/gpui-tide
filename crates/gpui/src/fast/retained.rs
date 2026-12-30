@@ -958,10 +958,18 @@ impl Window {
         let mut dependencies = cx.finish_recording_dependencies(recording.dependencies);
         let id = self.retained_state.subtree_stack.pop();
         let Some(index) = recording.index else {
-            // Inside a layer's content: the layer keeps how it was laid out.
+            if !crate::fast::layers::paint::inside_layer(self) {
+                return None;
+            }
+            // Inside a layer's content, which keeps no record of the view:
+            // what it read as it was laid out, outside the layer's
+            // recording, is the content's, as what it reads now is.
+            if let Some(layout_dependencies) = &layout_dependencies {
+                cx.replay_dependencies_in_place(&layout_dependencies.all);
+            }
+            // The layer keeps how it was laid out.
             if let (Some(id), Some(layout), Some(layout_dependencies)) =
                 (id, layout, layout_dependencies)
-                && crate::fast::layers::paint::inside_layer(self)
             {
                 crate::fast::layers::reuse::keep_view_layout(
                     self,
