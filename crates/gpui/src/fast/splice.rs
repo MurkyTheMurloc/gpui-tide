@@ -1283,8 +1283,6 @@ fn copy_record(
     }
 }
 
-/// The entity of the view whose element has the id `id`.
-#[inline(always)]
 /// Whether a view drawn inside the view `entity`, whose record last frame
 /// is `previous`, is dirty without a record of its own among those nested
 /// in it, as a view drawn in a layer's content is: it can be built again
@@ -1306,6 +1304,8 @@ fn dirty_without_record(window: &Window, entity: EntityId, previous: usize) -> b
     })
 }
 
+/// The entity of the view whose element has the id `id`.
+#[inline(always)]
 pub(crate) fn view_entity(id: &GlobalElementId) -> Option<EntityId> {
     match id.ids.last()? {
         ElementId::View(entity) => Some(*entity),
