@@ -519,7 +519,7 @@ impl App {
         };
         self.entities.mark_access_boundary();
         self.entities
-            .extend_accessed_recorded(dependencies.entities.iter());
+            .extend_accessed_recorded(&dependencies.entities);
         self.entities.mark_access_boundary();
         if self.entities.is_recording() {
             self.dependencies
@@ -749,18 +749,14 @@ impl EntityMap {
     /// Records entities accessed by a reused draw, as upstream's
     /// [`EntityMap::extend_accessed`] does, and adds them to the access log
     /// when a recording is open.
-    pub(crate) fn extend_accessed_recorded<'a>(
-        &mut self,
-        entities: impl IntoIterator<Item = &'a EntityId>,
-    ) {
-        let entities = entities.into_iter().copied();
-        if !self.is_recording() {
-            self.extend_accessed(entities);
-            return;
-        }
-        let entities: SmallVec<[EntityId; 16]> = entities.collect();
+    pub(crate) fn extend_accessed_recorded(&mut self, entities: &[EntityId]) {
         self.extend_accessed(entities.iter().copied());
-        self.access_log.access_log.borrow_mut().extend(entities);
+        if self.is_recording() {
+            self.access_log
+                .access_log
+                .borrow_mut()
+                .extend_from_slice(entities);
+        }
     }
 
     /// Whether any recording is open.
@@ -1270,6 +1266,17 @@ fn dedup_states(
 ///
 /// Repeats are found by hashing: a subtree's reads include those of every
 /// subtree nested in it, and looking back over them is quadratic.
+/// Whether every state in `some` is in `all` too, so that their union is
+/// `all`: each state at its first read, `all`'s coming first. Only looked
+/// for when `some` is short, where scanning costs less than the union.
+fn contains_states(all: &Rc<[(StateVersion, u64)]>, some: &Rc<[(StateVersion, u64)]>) -> bool {
+    Rc::ptr_eq(all, some)
+        || (some.len() <= 8
+            && some
+                .iter()
+                .all(|(version, _)| all.iter().any(|(other, _)| other.id() == version.id())))
+}
+
 fn unique_states(states: &[(StateVersion, u64)]) -> Rc<[(StateVersion, u64)]> {
     let mut seen = FxHashSet::with_capacity_and_hasher(states.len(), Default::default());
     states
@@ -1350,6 +1357,20 @@ impl RenderDependencies {
         Rc::ptr_eq(&self.entities, &other.entities)
     }
 
+    /// Whether these are `other` as it was: what a union with nothing new
+    /// to add leaves.
+    pub(crate) fn is_unchanged_from(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.entities, &other.entities)
+            && Rc::ptr_eq(&self.globals, &other.globals)
+            && Rc::ptr_eq(&self.states, &other.states)
+            && self.offset_reads.is(&other.offset_reads)
+            && self.generation == other.generation
+            && self.updates == other.updates
+            && self.writes.from == other.writes.from
+            && self.writes.to == other.writes.to
+            && self.writes.own == other.writes.own
+    }
+
     /// Both sets of dependencies at once, as of the earlier generation, so
     /// that a change either would have seen is still seen.
     pub(crate) fn union(&self, other: &Self) -> Self {
@@ -1360,8 +1381,10 @@ impl RenderDependencies {
                 ..self.clone()
             };
         }
-        let states = if other.states.is_empty() {
+        let states = if other.states.is_empty() || contains_states(&self.states, &other.states) {
             self.states.clone()
+        } else if self.states.is_empty() {
+            other.states.clone()
         } else {
             let mut states = self.states.to_vec();
             states.extend_from_slice(&other.states);
@@ -1381,7 +1404,38 @@ impl RenderDependencies {
 
 #[cfg(test)]
 mod tests {
-    use super::{StateVersion, unique_states};
+    use std::rc::Rc;
+
+    use super::{RenderDependencies, StateVersion, unique_states};
+
+    #[test]
+    fn a_union_keeps_each_state_at_its_first_read_when_the_other_adds_none() {
+        let (a, b) = (StateVersion::default(), StateVersion::default());
+        let first = RenderDependencies {
+            states: Rc::from([(a.clone(), a.get()), (b.clone(), b.get())]),
+            ..Default::default()
+        };
+        a.bump();
+        let later = RenderDependencies {
+            states: Rc::from([(a.clone(), a.get())]),
+            ..Default::default()
+        };
+
+        let union = first.union(&later);
+        let states: Vec<(usize, u64)> = union
+            .states
+            .iter()
+            .map(|(version, read_at)| (version.id(), *read_at))
+            .collect();
+        assert_eq!(states, vec![(a.id(), 0), (b.id(), 0)]);
+        let union = later.union(&first);
+        let states: Vec<(usize, u64)> = union
+            .states
+            .iter()
+            .map(|(version, read_at)| (version.id(), *read_at))
+            .collect();
+        assert_eq!(states, vec![(a.id(), 1), (b.id(), 0)]);
+    }
 
     #[test]
     fn unique_states_keeps_each_state_once_at_its_first_read_in_order() {

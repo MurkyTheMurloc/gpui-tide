@@ -1070,12 +1070,18 @@ impl Window {
         let start = self.paint_index();
         let mut segments: Vec<(PaintIndex, PaintIndex)> = Vec::with_capacity(gaps.len() + 1);
         let mut cursor = paint_range.start.clone();
+        // The gaps whose painting read what their prepaint did not, which
+        // `splice_prepaint` took in.
+        let mut read_in_paint = SmallVec::<[usize; 4]>::new();
         for gap in gaps.iter_mut() {
             let gap_record = &self.rendered_frame.retained.records[gap.record];
             let gap_range = gap_record.paint_range.clone();
             let context = gap_record.context.clone();
             let rebuild = gap_record.rebuild.clone().unwrap();
             let gap_id = gap_record.id.clone();
+            let gap_index = self.next_frame.retained.by_id.get(&gap_id).copied();
+            let prepainted =
+                gap_index.map(|index| self.next_frame.retained.records[index].dependencies.clone());
 
             segments.push((cursor.clone(), self.paint_index()));
             self.reuse_paint(cursor.clone()..gap_range.start.clone());
@@ -1101,6 +1107,13 @@ impl Window {
                 self.element_id_stack.pop();
             }
             self.leave_gap(inherited);
+            if let (Some(gap_index), Some(prepainted)) = (gap_index, prepainted)
+                && !self.next_frame.retained.records[gap_index]
+                    .dependencies
+                    .is_unchanged_from(&prepainted)
+            {
+                read_in_paint.push(gap_index);
+            }
             cursor = gap_range.end;
         }
         segments.push((cursor.clone(), self.paint_index()));
@@ -1110,18 +1123,17 @@ impl Window {
         // What the gaps read as they were painted is this view's too, as it
         // would be had the view been painted: `splice_prepaint` took in only
         // what they read up to their prepaint.
-        let target = &self.next_frame.retained;
-        let mut dependencies = target.records[*index].dependencies.clone();
-        for gap in gaps.iter() {
-            let gap_id = &self.rendered_frame.retained.records[gap.record].id;
-            if let Some(&gap_index) = target.by_id.get(gap_id) {
+        if !read_in_paint.is_empty() {
+            let target = &self.next_frame.retained;
+            let mut dependencies = target.records[*index].dependencies.clone();
+            for gap_index in read_in_paint {
                 dependencies = dependencies.union(&target.records[gap_index].dependencies);
             }
+            if !dependencies.shares_entities_with(&target.records[*index].dependencies) {
+                dependencies = dependencies.without_released_entities(cx);
+            }
+            self.next_frame.retained.records[*index].dependencies = dependencies;
         }
-        if !dependencies.shares_entities_with(&target.records[*index].dependencies) {
-            dependencies = dependencies.without_released_entities(cx);
-        }
-        self.next_frame.retained.records[*index].dependencies = dependencies;
 
         // The records copied along with it land where their stretch did.
         let mut copied_hovers: Vec<(HitboxId, bool)> = Vec::new();
