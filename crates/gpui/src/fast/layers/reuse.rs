@@ -144,7 +144,11 @@ pub(crate) fn carry_reads(window: &Window, cx: &mut App, id: &GlobalElementId) {
 
 /// Carries the paint records of the content of the layer of the container
 /// `id` into the frame being drawn, where painting the content would add
-/// them: what [`carry_prepaint`] carried the prepaint records of.
+/// them: what [`carry_prepaint`] carried the prepaint records of. The
+/// hovers the content was painted by go to the views around the container,
+/// as painting it reads them: so that a view drawn from last frame around
+/// a view beside the container is built again when they change, as after a
+/// frame that painted the layer.
 pub(crate) fn carry_paint(window: &mut Window, id: &GlobalElementId) {
     let frame = window.fast_layers.frame;
     let Some(layer) = window.fast_layers.layers.get_mut(id) else {
@@ -154,6 +158,17 @@ pub(crate) fn carry_paint(window: &mut Window, id: &GlobalElementId) {
         return;
     };
     let range = record.paint_range.clone();
+    let hovers = record.hovers.clone();
+    if !hovers.is_empty() && !window.retained_state.subtree_stack.is_empty() {
+        window.take_hover_reads();
+        window
+            .retained_state
+            .hover_dependencies
+            .extend_from_slice(&hovers);
+    }
+    let Some(layer) = window.fast_layers.layers.get_mut(id) else {
+        return;
+    };
     let delta = layer.input.stale;
     let scrolled = layer.input.scrolled;
     let viewport = layer.input.viewport;
