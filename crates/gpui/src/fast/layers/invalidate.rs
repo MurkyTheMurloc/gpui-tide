@@ -583,15 +583,17 @@ impl OffsetReads {
             (_, None) => self.clone(),
             (None, _) => other.clone(),
             // Each of `b` read in `a` as `a` holds it, or `a` read the
-            // offset: their union is `a`.
+            // offset: their union is `a`. Only looked for when `b` is short,
+            // where scanning costs less than the union, as for states.
             (Some(a), Some(b))
                 if Rc::ptr_eq(a, b)
-                    || b.iter().all(|read| {
-                        a.iter().any(|held| {
-                            held.version.id() == read.version.id()
-                                && (held.read == Read::Offset || held.read == read.read)
-                        })
-                    }) =>
+                    || (b.len() <= 8
+                        && b.iter().all(|read| {
+                            a.iter().any(|held| {
+                                held.version.id() == read.version.id()
+                                    && (held.read == Read::Offset || held.read == read.read)
+                            })
+                        })) =>
             {
                 self.clone()
             }
