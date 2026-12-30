@@ -1629,7 +1629,9 @@ fn finish_prepaint(window: &mut Window, cx: &mut App, id: &GlobalElementId) {
             prepaint.entities = without(entities, owner);
         }
         let rest = without(cx.entities_read_in(rest), owner);
-        let all = cx.finish_recording_dependencies(recording).all;
+        // In place, as a scroll layer's content: see
+        // `App::finish_recording_dependencies_in_place`.
+        let all = cx.finish_recording_dependencies_in_place(recording).all;
         let dependencies = without_owner(window, all.with_entities(rest));
         if let Some(frame) = frame_mut(window, id) {
             frame.dependencies = dependencies;
@@ -2799,7 +2801,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
                 row_paint_reads.insert(span.row, without(entities, owner));
             }
             let rest = without(cx.entities_read_in(rest), owner);
-            let all = cx.finish_recording_dependencies(recording).all;
+            let all = cx.finish_recording_dependencies_in_place(recording).all;
             without_owner(window, all.with_entities(rest))
         }
         None => RenderDependencies::default(),

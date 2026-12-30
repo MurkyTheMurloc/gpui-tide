@@ -5028,3 +5028,256 @@ mod layout_states {
         }
     }
 }
+
+/// A list whose layer composites, beside a view that changes in the same
+/// update as something the list's rows read or how they are hovered: the
+/// view holding the list is built again, not drawn from last frame around
+/// the view beside it with the rows as they were.
+mod beside {
+    use super::{
+        Decision, ROW_HEIGHT, VIEWPORT_HEIGHT, VIEWPORT_WIDTH, decision, draw, with_window,
+    };
+    use crate::{
+        AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement,
+        ListAlignment, ListState, MouseMoveEvent, ParentElement as _, Render, ScrollDelta,
+        ScrollEvent, Styled as _, TestAppContext, TouchPhase, Window, canvas, div, point, px, rgb,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeSet,
+        rc::Rc,
+    };
+
+    /// A colour the rows paint with.
+    struct Tint(u32);
+
+    /// A view drawn beside the list.
+    struct Counter(u32);
+
+    impl Render for Counter {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(10.)).h(px(10.)).bg(rgb(self.0))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Uniform,
+        List,
+    }
+
+    /// What the rows painted: the tint, and the rows painted hovered.
+    #[derive(Clone, Default)]
+    struct Painted {
+        tint: Rc<Cell<u32>>,
+        hovered: Rc<RefCell<BTreeSet<usize>>>,
+    }
+
+    /// A row: painted in the tint, read as the row renders, and over it
+    /// green where its hitbox is hovered.
+    fn row(ix: usize, tint: &Entity<Tint>, painted: &Painted, cx: &App) -> AnyElement {
+        let color = tint.read(cx).0;
+        let painted = painted.clone();
+        div()
+            .w(px(VIEWPORT_WIDTH))
+            .h(px(ROW_HEIGHT))
+            .child(
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, crate::HitboxBehavior::Normal),
+                    move |bounds, hitbox, window, _| {
+                        painted.tint.set(color);
+                        window.paint_quad(crate::fill(bounds, rgb(color)));
+                        if hitbox.is_hovered(window) {
+                            painted.hovered.borrow_mut().insert(ix);
+                            window.paint_quad(crate::fill(bounds, rgb(0x00ff00)));
+                        } else {
+                            painted.hovered.borrow_mut().remove(&ix);
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+    /// A page of its own view: a list of 40 rows of 20 px at the top left
+    /// of the window, and a [`Counter`] below it.
+    struct Page {
+        kind: Kind,
+        state: ListState,
+        tint: Entity<Tint>,
+        counter: Entity<Counter>,
+        painted: Painted,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (tint, painted) = (self.tint.clone(), self.painted.clone());
+            let list = match self.kind {
+                Kind::Uniform => crate::uniform_list(
+                    "list",
+                    40,
+                    cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|ix| row(ix, &tint, &painted, cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .w(px(VIEWPORT_WIDTH))
+                .h(px(VIEWPORT_HEIGHT))
+                .into_any_element(),
+                Kind::List => crate::list(self.state.clone(), move |ix, _, cx| {
+                    row(ix, &tint, &painted, cx)
+                })
+                .w(px(VIEWPORT_WIDTH))
+                .h(px(VIEWPORT_HEIGHT))
+                .into_any_element(),
+            };
+            div().child(list).child(self.counter.clone())
+        }
+    }
+
+    /// A window holding a [`Page`].
+    struct Root {
+        page: Entity<Page>,
+    }
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(rgb(0xffffff)).child(self.page.clone())
+        }
+    }
+
+    fn open(cx: &mut TestAppContext, kind: Kind) -> (AnyWindowHandle, Entity<Page>) {
+        let window = cx.add_window(move |_, cx| {
+            let tint = cx.new(|_| Tint(0xff0000));
+            let counter = cx.new(|_| Counter(0));
+            Root {
+                page: cx.new(|_| Page {
+                    kind,
+                    state: ListState::new(40, ListAlignment::Top, px(100.)),
+                    tint,
+                    counter,
+                    painted: Painted::default(),
+                }),
+            }
+        });
+        let page = window.update(cx, |root, _, _| root.page.clone()).unwrap();
+        let window = window.into();
+        draw(cx, window);
+        draw(cx, window);
+        (window, page)
+    }
+
+    fn move_pointer(cx: &mut TestAppContext, window: AnyWindowHandle, y: f32) {
+        with_window(cx, window, |window, cx| {
+            window.dispatch_event(
+                crate::PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(20.), px(y)),
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }),
+                cx,
+            );
+        });
+    }
+
+    /// Scrolls by `dy` with the wheel at y 50, draws the frame that follows,
+    /// and returns what the list decided in it.
+    fn wheel(cx: &mut TestAppContext, window: AnyWindowHandle, dy: f32) -> Option<Decision> {
+        let frame = with_window(cx, window, |window, _| window.fast_layers.frame);
+        with_window(cx, window, |window, cx| {
+            window.dispatch_event(
+                crate::PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(20.), px(50.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    modifiers: Default::default(),
+                    touch_phase: TouchPhase::Moved,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        });
+        if with_window(cx, window, |window, _| window.fast_layers.frame) == frame {
+            draw(cx, window);
+        }
+        decision(cx, window)
+    }
+
+    /// Draws the frames the window asks for until it asks for none.
+    fn draw_asked_frames(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        for _ in 0..8 {
+            if !with_window(cx, window, |window, _| window.asks_for_a_frame()) {
+                return;
+            }
+            with_window(cx, window, |window, cx| window.simulate_next_frame(cx));
+            if with_window(cx, window, |window, _| window.invalidator.is_dirty()) {
+                draw(cx, window);
+            }
+        }
+    }
+
+    /// Changes `change` and the counter beside the list in one update, and
+    /// draws the frames that follow.
+    fn change_beside(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        page: &Entity<Page>,
+        change: impl FnOnce(&mut App),
+    ) {
+        let counter = page.update(cx, |page, _| page.counter.clone());
+        cx.update(|cx| {
+            counter.update(cx, |counter, cx| {
+                counter.0 = 0x0000ff;
+                cx.notify();
+            });
+            change(cx);
+        });
+        draw_asked_frames(cx, window);
+    }
+
+    /// Promotes the list with the wheel at y 50 and composites it once.
+    fn composite(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Bypass));
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Repaint));
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Composite));
+        assert!(!with_window(cx, window, |window, _| window.asks_for_a_frame()));
+    }
+
+    fn a_model_rows_read_is_drawn_when_a_view_beside_changes(cx: &mut TestAppContext, kind: Kind) {
+        let (window, page) = open(cx, kind);
+        move_pointer(cx, window, 300.);
+        composite(cx, window);
+        let (tint, painted) = page.update(cx, |page, _| (page.tint.clone(), page.painted.clone()));
+        assert_eq!(painted.tint.get(), 0xff0000);
+
+        change_beside(cx, window, &page, |cx| {
+            tint.update(cx, |tint, cx| {
+                tint.0 = 0x00ff00;
+                cx.notify();
+            })
+        });
+        assert_eq!(
+            painted.tint.get(),
+            0x00ff00,
+            "the rows are painted with the new tint"
+        );
+        assert!(!with_window(cx, window, |window, _| window.asks_for_a_frame()));
+    }
+
+    #[crate::test]
+    fn a_model_uniform_list_rows_read_is_drawn_when_a_view_beside_changes(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_model_rows_read_is_drawn_when_a_view_beside_changes(cx, Kind::Uniform);
+    }
+
+    #[crate::test]
+    fn a_model_list_rows_read_is_drawn_when_a_view_beside_changes(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_model_rows_read_is_drawn_when_a_view_beside_changes(cx, Kind::List);
+    }
+}
