@@ -2810,9 +2810,10 @@ mod decisions {
     }
 
     /// A view drawn inside the content of a composited layer, not cached,
-    /// keeps the window told of its changes: it renders while the view
-    /// holding the container lays out, not among what the content read, and
-    /// a frame compositing the layer lays it out from its kept layout.
+    /// keeps the window told of its changes: drawn again on a frame that
+    /// repaints the layer, it renders while the view holding the container
+    /// lays out, outside the layer's recording, and a frame compositing the
+    /// layer lays it out from its kept layout.
     #[crate::test]
     fn a_view_in_composited_content_draws_a_frame_when_notified(cx: &mut TestAppContext) {
         if !crate::fast::layers::COMPILED {
@@ -2836,6 +2837,13 @@ mod decisions {
             .unwrap();
         draw(cx, window);
         promote(cx, window);
+        frame_after(cx, window, |cx| {
+            badge.update(cx, |badge, cx| {
+                badge.0 = 0xfe0000;
+                cx.notify();
+            })
+        });
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
         assert_eq!(scroll(cx, window, -20.), Some(Decision::Composite));
 
         let before = frames(cx, window);
