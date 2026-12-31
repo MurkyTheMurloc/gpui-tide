@@ -250,3 +250,97 @@ mod ancestor_reuse {
         assert_eq!(renders.get(), after_parent);
     }
 }
+
+/// A view that counts how often it renders, holding `child`.
+struct Counted<V: 'static> {
+    renders: std::rc::Rc<std::cell::Cell<u32>>,
+    child: Entity<V>,
+}
+
+impl<V: Render> Render for Counted<V> {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.renders.set(self.renders.get() + 1);
+        div().size_full().child(self.child.clone())
+    }
+}
+
+/// A view drawing `popover`, deferred, beside a box of its own.
+struct Anchor {
+    popover: Entity<Popover>,
+}
+
+impl Render for Anchor {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size(px(20.))
+            .child(crate::deferred(self.popover.clone()))
+    }
+}
+
+/// A view drawn deferred, which paints how often it rendered.
+struct Popover {
+    renders: std::rc::Rc<std::cell::Cell<u32>>,
+}
+
+impl Render for Popover {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.renders.set(self.renders.get() + 1);
+        div().size(px(10.))
+    }
+}
+
+/// A view drawn deferred, notified alone, is built again with the view it
+/// is deferred from; the views around that one are drawn from last frame
+/// around it.
+#[test]
+fn a_view_drawn_deferred_notified_alone_builds_no_view_around_the_one_deferring_it() {
+    let mut cx = TestAppContext::single();
+    let root_renders = std::rc::Rc::new(std::cell::Cell::new(0));
+    let page_renders = std::rc::Rc::new(std::cell::Cell::new(0));
+    let popover_renders = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (root, page) = (root_renders.clone(), page_renders.clone());
+    let shown = popover_renders.clone();
+    let window = cx.add_window(move |_, cx| {
+        let popover = cx.new(|_| Popover { renders: shown });
+        let anchor = cx.new(|_| Anchor { popover });
+        let page = cx.new(|_| Counted {
+            renders: page,
+            child: anchor,
+        });
+        Counted {
+            renders: root,
+            child: page,
+        }
+    });
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+    };
+    draw(&mut cx);
+    draw(&mut cx);
+    let popover = window
+        .update(&mut cx, |root, _, cx| {
+            let anchor = root.child.read(cx).child.clone();
+            anchor.read(cx).popover.clone()
+        })
+        .unwrap();
+    let (root_before, page_before, popover_before) = (
+        root_renders.get(),
+        page_renders.get(),
+        popover_renders.get(),
+    );
+
+    popover.update(&mut cx, |_, cx| cx.notify());
+    draw(&mut cx);
+    assert_eq!(
+        popover_renders.get(),
+        popover_before + 1,
+        "the popover is drawn"
+    );
+    assert_eq!(
+        root_renders.get(),
+        root_before,
+        "the root is drawn around it"
+    );
+    assert_eq!(page_renders.get(), page_before, "and so is the page");
+}

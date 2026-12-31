@@ -569,11 +569,35 @@ impl OffsetReads {
         self.0.iter().flat_map(|reads| reads.iter())
     }
 
+    /// Whether these are the very reads `other` holds.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// Both sets of reads.
     pub(crate) fn union(&self, other: &Self) -> Self {
         match (&self.0, &other.0) {
             (_, None) => self.clone(),
             (None, _) => other.clone(),
+            // Each of `b` read in `a` as `a` holds it, or `a` read the
+            // offset: their union is `a`. Only looked for when `b` is short,
+            // where scanning costs less than the union, as for states.
+            (Some(a), Some(b))
+                if Rc::ptr_eq(a, b)
+                    || (b.len() <= 8
+                        && b.iter().all(|read| {
+                            a.iter().any(|held| {
+                                held.version.id() == read.version.id()
+                                    && (held.read == Read::Offset || held.read == read.read)
+                            })
+                        })) =>
+            {
+                self.clone()
+            }
             (Some(a), Some(b)) => {
                 let mut reads = a.to_vec();
                 reads.extend(b.iter().cloned());

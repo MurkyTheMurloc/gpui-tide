@@ -281,7 +281,10 @@ impl Element for UniformList {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let max_items = self.item_count;
-        let item_size = self.measure_item(None, window, cx);
+        let item_size =
+            crate::fast::layers::lists::measure_for_layout(window, cx, global_id, |window, cx| {
+                self.measure_item(None, window, cx)
+            });
         let layout_id = self.interactivity.request_layout(
             global_id,
             inspector_id,
@@ -710,7 +713,9 @@ impl UniformList {
             }),
             AvailableSpace::MinContent,
         );
-        item_to_measure.layout_as_root(available_space, window, cx)
+        crate::fast::layers::lists::lay_out_measured(window, cx, |window, cx| {
+            item_to_measure.layout_as_root(available_space, window, cx)
+        })
     }
 
     /// Track and render scroll state of this list with reference to the given scroll handle.

@@ -52,7 +52,8 @@ use crate::{
     fast::{
         dependencies::{DependencyRecording, RenderDependencies, StateVersion},
         layers::{
-            COMPILED, active, input, invalidate,
+            COMPILED, active, input,
+            invalidate::{self, ScrollSource},
             paint::{self, Painting},
             policy::{self, Decision},
             record::LayerRecord,
@@ -106,6 +107,9 @@ pub(crate) struct LayerRows {
     rows: BTreeMap<usize, Row>,
     /// A uniform list's measured item, as last measured.
     measured: Option<Measured>,
+    /// The writes the measured item made as the list's last layout measured
+    /// it (see [`measure_for_layout`]).
+    layout_writes: Range<u64>,
     /// The layer's translation in the last frame that drew its rows.
     last_translation: Option<Point<ScaledPixels>>,
     /// The rows the list showed in the last frame that drew it, and that
@@ -316,6 +320,10 @@ struct Measured {
     size: Size<Pixels>,
     rem_size: Pixels,
     text_style: TextStyle,
+    /// What measuring the item read, the view holding the list aside: the
+    /// item is not one of the rows the layer holds, so the layer's record
+    /// does not hold it.
+    dependencies: RenderDependencies,
 }
 
 /// The rows a list renders into its layer this frame.
@@ -791,6 +799,51 @@ fn foretold_hit_test(
     hit
 }
 
+/// Lays out a uniform list's measured item, leaving what it reads to the
+/// view drawing the list as read by that view itself. The item is drawn
+/// only to be measured, never prepainted, so a view in it keeps no record
+/// and no dispatch node the view around could be drawn from last frame
+/// around: a change to what it reads builds that view again, also when a
+/// view beside the list changes in the same update.
+pub(crate) fn lay_out_measured<R>(
+    window: &mut Window,
+    cx: &mut App,
+    lay_out: impl FnOnce(&mut Window, &mut App) -> R,
+) -> R {
+    if !cx.entities.is_recording() {
+        return lay_out(window, cx);
+    }
+    let recording = cx.begin_recording_dependencies();
+    let laid_out = lay_out(window, cx);
+    cx.finish_recording_dependencies_in_place(recording);
+    laid_out
+}
+
+/// Measures a uniform list's measured item with `measure` for the layout
+/// of the list `id`, remembering the writes the item made: its own, made
+/// on every layout of the list, not a change of what it read (see
+/// [`kept_item_size`]).
+pub(crate) fn measure_for_layout(
+    window: &mut Window,
+    cx: &mut App,
+    id: Option<&GlobalElementId>,
+    measure: impl FnOnce(&mut Window, &mut App) -> Size<Pixels>,
+) -> Size<Pixels> {
+    if !LIST_LAYERS || !COMPILED {
+        return measure(window, cx);
+    }
+    let Some(id) = id.filter(|id| window.fast_layers.layers.contains_key(*id)) else {
+        return measure(window, cx);
+    };
+    let start = crate::fast::dependencies::write_generation_now();
+    let size = measure(window, cx);
+    let end = crate::fast::dependencies::write_generation_now();
+    if let Some(layer) = window.fast_layers.layers.get_mut(id) {
+        layer.rows.layout_writes = start..end;
+    }
+    size
+}
+
 /// The size of a uniform list's measured item: `measure`d, unless the
 /// frame only scrolls the list's layer, whose content, the measured item
 /// included, is then as it was (spec §8).
@@ -800,19 +853,22 @@ pub(crate) fn measure_item(
     id: Option<&GlobalElementId>,
     measure: impl FnOnce(&mut Window, &mut App) -> Size<Pixels>,
 ) -> Size<Pixels> {
-    if !LIST_LAYERS {
+    if !LIST_LAYERS || !COMPILED {
         return measure(window, cx);
     }
-    if !COMPILED || window.fast_layers.layers.is_empty() {
-        return measure(window, cx);
-    }
-    let Some(id) = id else {
+    // A list without a layer keeps no measured item.
+    let Some(id) = id.filter(|id| window.fast_layers.layers.contains_key(*id)) else {
         return measure(window, cx);
     };
     if let Some(size) = kept_item_size(window, cx, id) {
         return size;
     }
+    let recording = cx.begin_recording_dependencies();
     let size = measure(window, cx);
+    let dependencies = without_owner(
+        window,
+        cx.finish_recording_dependencies_in_place(recording).all,
+    );
     let rem_size = window.rem_size();
     let text_style = window.text_style();
     if let Some(layer) = window.fast_layers.layers.get_mut(id) {
@@ -820,13 +876,15 @@ pub(crate) fn measure_item(
             size,
             rem_size,
             text_style,
+            dependencies,
         });
     }
     size
 }
 
 /// The measured item's size as the layer of the list `id` keeps it, if the
-/// frame only scrolls the layer.
+/// frame only scrolls the layer and nothing the item read changed: aside
+/// from what the item wrote as the list's layout measured it this frame.
 fn kept_item_size(window: &Window, cx: &App, id: &GlobalElementId) -> Option<Size<Pixels>> {
     if paint::inside_layer(window) || !list_layers_active(window, cx) {
         return None;
@@ -837,6 +895,16 @@ fn kept_item_size(window: &Window, cx: &App, id: &GlobalElementId) -> Option<Siz
     if !layer.rows.list
         || measured.rem_size != window.rem_size()
         || measured.text_style != window.text_style()
+        || read_changed(
+            window,
+            cx,
+            &measured.dependencies,
+            &owner_render_writes(window)
+                .into_iter()
+                .chain(Some(&layer.rows.layout_writes))
+                .collect::<SmallVec<[_; 2]>>(),
+            window.fast_layers.scrolls.source(id).as_ref(),
+        )
     {
         return None;
     }
@@ -1052,7 +1120,7 @@ fn keep_reads(window: &mut Window, cx: &mut App, id: &GlobalElementId) {
     // What the rows read, and the views drawn in them, told apart from what
     // the list does: the rows keep it themselves.
     let start = reads_len();
-    cx.entities.extend_accessed_recorded(record.views.iter());
+    cx.entities.extend_accessed_recorded(&record.views);
     for row in window.fast_layers.layers[id].rows.rows.values() {
         cx.replay_dependencies(&row.dependencies);
     }
@@ -1111,27 +1179,55 @@ fn changed_rows(window: &Window, cx: &App, id: &GlobalElementId) -> BTreeSet<usi
         return BTreeSet::new();
     };
     let source = window.fast_layers.scrolls.source(id);
-    let owner_writes = invalidate::owner_view(window)
-        .and_then(|owner| window.retained_state.render_writes.get(&owner))
-        .filter(|writes| !writes.is_empty());
+    let owner_writes = owner_render_writes(window);
     layer
         .rows
         .rows
         .iter()
         .filter(|(_, row)| {
-            let masked;
-            let dependencies = match owner_writes {
-                Some(writes) => {
-                    masked = row.dependencies.with_own_writes(writes.start, writes.end);
-                    &masked
-                }
-                None => &row.dependencies,
-            };
-            invalidate::changed(window, cx, dependencies, source.as_ref())
-                || invalidate::views_notified(window, &row.views)
+            read_changed(
+                window,
+                cx,
+                &row.dependencies,
+                owner_writes.as_slice(),
+                source.as_ref(),
+            ) || invalidate::views_notified(window, &row.views)
         })
         .map(|(ix, _)| *ix)
         .collect()
+}
+
+/// What the `render` of the view holding the list being drawn wrote this
+/// frame, if it wrote anything: not a change of what the list's rows or its
+/// measured item read (see [`changed_rows`]).
+fn owner_render_writes(window: &Window) -> Option<&Range<u64>> {
+    invalidate::owner_view(window)
+        .and_then(|owner| window.retained_state.render_writes.get(&owner))
+        .filter(|writes| !writes.is_empty())
+}
+
+/// Whether what a list's row or measured item read, `dependencies`,
+/// changed: aside from `own_writes`, such as what the view holding the list
+/// wrote as it rendered, and from the list's own scroll state at `source`.
+fn read_changed(
+    window: &Window,
+    cx: &App,
+    dependencies: &RenderDependencies,
+    own_writes: &[&Range<u64>],
+    source: Option<&ScrollSource>,
+) -> bool {
+    let masked;
+    let dependencies = match own_writes.split_first() {
+        Some((first, rest)) => {
+            masked = rest.iter().fold(
+                dependencies.with_own_writes(first.start, first.end),
+                |masked, writes| masked.with_own_writes(writes.start, writes.end),
+            );
+            &masked
+        }
+        None => dependencies,
+    };
+    invalidate::changed(window, cx, dependencies, source)
 }
 
 /// Whether the view `view` is drawn in a row the layer of the list `id`
@@ -1210,7 +1306,12 @@ fn carry_prepaint_rows(window: &mut Window, id: &GlobalElementId) {
 }
 
 /// Carries into the frame being drawn the paint records of the rows whose
-/// prepaint records [`carry_prepaint_rows`] carried.
+/// prepaint records [`carry_prepaint_rows`] carried. The hovers the rows
+/// the list shows were painted by go to the views around the list, as
+/// painting them reads them: so that a view drawn from last frame around a
+/// view beside the list is built again when they change, as after a frame
+/// that painted the rows (see [`reuse::carry_paint`]). A row the list does
+/// not show is checked again before it shows, as [`check_hovers`] says.
 fn carry_paint_rows(window: &mut Window, id: &GlobalElementId) {
     let scale_factor = window.scale_factor();
     let Some(layer) = window.fast_layers.layers.get_mut(id) else {
@@ -1224,13 +1325,22 @@ fn carry_paint_rows(window: &mut Window, id: &GlobalElementId) {
     }
     let carried = frame.carried.clone();
     let leaving = frame.leaving.clone();
+    let visible = frame.visible.clone();
     let (translation, viewport) = (frame.translation, frame.viewport);
     let last_translation = layer.rows.last_translation;
     let mut rows = mem::take(&mut layer.rows.rows);
+    let read_hovers = !window.retained_state.subtree_stack.is_empty();
     for ix in &carried {
         let Some(row) = rows.get_mut(ix) else {
             continue;
         };
+        if read_hovers && !row.hovers.is_empty() && visible.contains(ix) && !leaving.contains(ix) {
+            window.take_hover_reads();
+            window
+                .retained_state
+                .hover_dependencies
+                .extend_from_slice(&row.hovers);
+        }
         let delta = row.delta(translation, scale_factor);
         // The rendered frame holds the row's debug bounds where it showed.
         let scrolled = last_translation.map_or(delta, |last| delta - row.delta(last, scale_factor));
@@ -1630,7 +1740,9 @@ fn finish_prepaint(window: &mut Window, cx: &mut App, id: &GlobalElementId) {
             prepaint.entities = without(entities, owner);
         }
         let rest = without(cx.entities_read_in(rest), owner);
-        let all = cx.finish_recording_dependencies(recording).all;
+        // In place, as a scroll layer's content: see
+        // `App::finish_recording_dependencies_in_place`.
+        let all = cx.finish_recording_dependencies_in_place(recording).all;
         let dependencies = without_owner(window, all.with_entities(rest));
         if let Some(frame) = frame_mut(window, id) {
             frame.dependencies = dependencies;
@@ -2800,7 +2912,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
                 row_paint_reads.insert(span.row, without(entities, owner));
             }
             let rest = without(cx.entities_read_in(rest), owner);
-            let all = cx.finish_recording_dependencies(recording).all;
+            let all = cx.finish_recording_dependencies_in_place(recording).all;
             without_owner(window, all.with_entities(rest))
         }
         None => RenderDependencies::default(),

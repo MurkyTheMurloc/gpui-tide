@@ -959,10 +959,18 @@ impl Window {
         let mut dependencies = cx.finish_recording_dependencies(recording.dependencies);
         let id = self.retained_state.subtree_stack.pop();
         let Some(index) = recording.index else {
-            // Inside a layer's content: the layer keeps how it was laid out.
+            if !crate::fast::layers::paint::inside_layer(self) {
+                return None;
+            }
+            // Inside a layer's content, which keeps no record of the view:
+            // what it read as it was laid out, outside the layer's
+            // recording, is the content's, as what it reads now is.
+            if let Some(layout_dependencies) = &layout_dependencies {
+                cx.replay_dependencies_in_place(&layout_dependencies.all);
+            }
+            // The layer keeps how it was laid out.
             if let (Some(id), Some(layout), Some(layout_dependencies)) =
                 (id, layout, layout_dependencies)
-                && crate::fast::layers::paint::inside_layer(self)
             {
                 crate::fast::layers::reuse::keep_view_layout(
                     self,
@@ -1297,6 +1305,13 @@ pub(crate) fn begin_deferred_prepaint(
             .iter()
             .map(|&index| window.next_frame.retained.id(index).clone()),
     );
+    // Open while it is prepainted, so that what it defers in turn is theirs
+    // too: it is drawn after them, when they are closed.
+    window
+        .next_frame
+        .retained
+        .open
+        .extend(enclosing.0.iter().copied());
     Some(DeferredRetainedRecording {
         enclosing,
         dependencies: cx.begin_recording_dependencies(),
@@ -1345,6 +1360,11 @@ pub(crate) fn finish_deferred(
     let dependencies = cx.finish_recording_dependencies(recording.dependencies);
     window.retained_state.subtree_stack.clear();
     let enclosing = &recording.enclosing.0;
+    // A prepaint, which `begin_deferred_prepaint` opened them for.
+    if recording.hovers_start.is_none() {
+        let open = &mut window.next_frame.retained.open;
+        open.truncate(open.len().saturating_sub(enclosing.len()));
+    }
     window
         .next_frame
         .retained
