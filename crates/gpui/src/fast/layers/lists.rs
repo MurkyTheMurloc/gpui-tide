@@ -51,8 +51,7 @@ use crate::{
     fast::{
         dependencies::{DependencyRecording, RenderDependencies, StateVersion},
         layers::{
-            COMPILED, active, input,
-            invalidate::{self, ScrollSource},
+            COMPILED, active, input, invalidate,
             paint::{self, Painting},
             policy::{self, Decision},
             record::LayerRecord,
@@ -106,9 +105,6 @@ pub(crate) struct LayerRows {
     rows: BTreeMap<usize, Row>,
     /// A uniform list's measured item, as last measured.
     measured: Option<Measured>,
-    /// The writes the measured item made as the list's last layout measured
-    /// it (see [`measure_for_layout`]).
-    layout_writes: Range<u64>,
     /// The layer's translation in the last frame that drew its rows.
     last_translation: Option<Point<ScaledPixels>>,
     /// The rows the list showed in the last frame that drew it, and that
@@ -819,9 +815,12 @@ pub(crate) fn lay_out_measured<R>(
 }
 
 /// Measures a uniform list's measured item with `measure` for the layout
-/// of the list `id`, remembering the writes the item made: its own, made
-/// on every layout of the list, not a change of what it read (see
-/// [`kept_item_size`]).
+/// of the list `id`, and keeps the size on the list's layer with what the
+/// item read as it was measured, the view drawing the list aside. The
+/// prepaint of the frame keeps that size unless what the item read changed
+/// since (see [`kept_item_size`]): the writes made before it was measured,
+/// by the view drawing the list as it rendered or by any other, and those
+/// the item made itself as it was measured, are in the size.
 pub(crate) fn measure_for_layout(
     window: &mut Window,
     cx: &mut App,
@@ -834,13 +833,34 @@ pub(crate) fn measure_for_layout(
     let Some(id) = id.filter(|id| window.fast_layers.layers.contains_key(*id)) else {
         return measure(window, cx);
     };
-    let start = crate::fast::dependencies::write_generation_now();
+    let recording = cx.begin_recording_dependencies();
     let size = measure(window, cx);
-    let end = crate::fast::dependencies::write_generation_now();
-    if let Some(layer) = window.fast_layers.layers.get_mut(id) {
-        layer.rows.layout_writes = start..end;
-    }
+    let dependencies = cx.finish_recording_dependencies_in_place(recording).all;
+    // The view being laid out, which a list renders its rows as.
+    let owner = window.rendered_entity_stack.last().copied();
+    let dependencies = invalidate::without_entity(&dependencies, owner).unwrap_or(dependencies);
+    keep_measured(window, id, size, dependencies);
     size
+}
+
+/// Keeps on the layer of the list `id` the size of its measured item and
+/// what it was measured with.
+fn keep_measured(
+    window: &mut Window,
+    id: &GlobalElementId,
+    size: Size<Pixels>,
+    dependencies: RenderDependencies,
+) {
+    let rem_size = window.rem_size();
+    let text_style = window.text_style();
+    if let Some(layer) = window.fast_layers.layers.get_mut(id) {
+        layer.rows.measured = Some(Measured {
+            size,
+            rem_size,
+            text_style,
+            dependencies,
+        });
+    }
 }
 
 /// The size of a uniform list's measured item: `measure`d, unless the
@@ -868,22 +888,13 @@ pub(crate) fn measure_item(
         window,
         cx.finish_recording_dependencies_in_place(recording).all,
     );
-    let rem_size = window.rem_size();
-    let text_style = window.text_style();
-    if let Some(layer) = window.fast_layers.layers.get_mut(id) {
-        layer.rows.measured = Some(Measured {
-            size,
-            rem_size,
-            text_style,
-            dependencies,
-        });
-    }
+    keep_measured(window, id, size, dependencies);
     size
 }
 
 /// The measured item's size as the layer of the list `id` keeps it, if the
-/// frame only scrolls the layer and nothing the item read changed: aside
-/// from what the item wrote as the list's layout measured it this frame.
+/// frame only scrolls the layer and nothing the item read changed since it
+/// was measured, by the list's layout this frame or before.
 fn kept_item_size(window: &Window, cx: &App, id: &GlobalElementId) -> Option<Size<Pixels>> {
     if paint::inside_layer(window) || !list_layers_active(window, cx) {
         return None;
@@ -894,16 +905,7 @@ fn kept_item_size(window: &Window, cx: &App, id: &GlobalElementId) -> Option<Siz
     if !layer.rows.list
         || measured.rem_size != window.rem_size()
         || measured.text_style != window.text_style()
-        || read_changed(
-            window,
-            cx,
-            &measured.dependencies,
-            &owner_render_writes(window)
-                .into_iter()
-                .chain(Some(&layer.rows.layout_writes))
-                .collect::<SmallVec<[_; 2]>>(),
-            window.fast_layers.scrolls.source(id).as_ref(),
-        )
+        || invalidate::changed(window, cx, &measured.dependencies, None)
     {
         return None;
     }
@@ -1178,55 +1180,27 @@ fn changed_rows(window: &Window, cx: &App, id: &GlobalElementId) -> BTreeSet<usi
         return BTreeSet::new();
     };
     let source = window.fast_layers.scrolls.source(id);
-    let owner_writes = owner_render_writes(window);
+    let owner_writes = invalidate::owner_view(window)
+        .and_then(|owner| window.retained_state.render_writes.get(&owner))
+        .filter(|writes| !writes.is_empty());
     layer
         .rows
         .rows
         .iter()
         .filter(|(_, row)| {
-            read_changed(
-                window,
-                cx,
-                &row.dependencies,
-                owner_writes.as_slice(),
-                source.as_ref(),
-            ) || invalidate::views_notified(window, &row.views)
+            let masked;
+            let dependencies = match owner_writes {
+                Some(writes) => {
+                    masked = row.dependencies.with_own_writes(writes.start, writes.end);
+                    &masked
+                }
+                None => &row.dependencies,
+            };
+            invalidate::changed(window, cx, dependencies, source.as_ref())
+                || invalidate::views_notified(window, &row.views)
         })
         .map(|(ix, _)| *ix)
         .collect()
-}
-
-/// What the `render` of the view holding the list being drawn wrote this
-/// frame, if it wrote anything: not a change of what the list's rows or its
-/// measured item read (see [`changed_rows`]).
-fn owner_render_writes(window: &Window) -> Option<&Range<u64>> {
-    invalidate::owner_view(window)
-        .and_then(|owner| window.retained_state.render_writes.get(&owner))
-        .filter(|writes| !writes.is_empty())
-}
-
-/// Whether what a list's row or measured item read, `dependencies`,
-/// changed: aside from `own_writes`, such as what the view holding the list
-/// wrote as it rendered, and from the list's own scroll state at `source`.
-fn read_changed(
-    window: &Window,
-    cx: &App,
-    dependencies: &RenderDependencies,
-    own_writes: &[&Range<u64>],
-    source: Option<&ScrollSource>,
-) -> bool {
-    let masked;
-    let dependencies = match own_writes.split_first() {
-        Some((first, rest)) => {
-            masked = rest.iter().fold(
-                dependencies.with_own_writes(first.start, first.end),
-                |masked, writes| masked.with_own_writes(writes.start, writes.end),
-            );
-            &masked
-        }
-        None => dependencies,
-    };
-    invalidate::changed(window, cx, dependencies, source)
 }
 
 /// Whether the view `view` is drawn in a row the layer of the list `id`
