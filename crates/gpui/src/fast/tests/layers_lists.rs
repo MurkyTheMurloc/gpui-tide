@@ -5037,12 +5037,17 @@ mod beside {
     use super::{
         Decision, ROW_HEIGHT, VIEWPORT_HEIGHT, VIEWPORT_WIDTH, decision, draw, with_window,
     };
+    use crate::InteractiveElement as _;
     use crate::{
         AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement,
         ListAlignment, ListState, MouseMoveEvent, ParentElement as _, Render, ScrollDelta,
         ScrollEvent, Styled as _, TestAppContext, TouchPhase, Window, canvas, div, point, px, rgb,
     };
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeSet,
+        rc::Rc,
+    };
 
     /// A colour the rows paint with.
     struct Tint(u32);
@@ -5062,15 +5067,16 @@ mod beside {
         List,
     }
 
-    /// What the rows painted: the tint.
+    /// What the rows painted: the tint, and the rows painted hovered.
     #[derive(Clone, Default)]
     struct Painted {
         tint: Rc<Cell<u32>>,
+        hovered: Rc<RefCell<BTreeSet<usize>>>,
     }
 
     /// A row: painted in the tint, read as the row renders, and over it
-    /// green where its hitbox is hovered.
-    fn row(tint: &Entity<Tint>, painted: &Painted, cx: &App) -> AnyElement {
+    /// green where its hitbox, the left half of the row, is hovered.
+    fn row(ix: usize, tint: &Entity<Tint>, painted: &Painted, cx: &App) -> AnyElement {
         let color = tint.read(cx).0;
         let painted = painted.clone();
         div()
@@ -5083,22 +5089,45 @@ mod beside {
                         painted.tint.set(color);
                         window.paint_quad(crate::fill(bounds, rgb(color)));
                         if hitbox.is_hovered(window) {
+                            painted.hovered.borrow_mut().insert(ix);
                             window.paint_quad(crate::fill(bounds, rgb(0x00ff00)));
+                        } else {
+                            painted.hovered.borrow_mut().remove(&ix);
                         }
                     },
                 )
-                .size_full(),
+                .w(px(VIEWPORT_WIDTH / 2.))
+                .h_full(),
             )
             .into_any_element()
     }
 
+    /// A view over the list that, shown, takes the pointer from the rows.
+    struct Overlay(bool);
+
+    impl Render for Overlay {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let overlay = div().absolute().top_0().left_0();
+            if self.0 {
+                overlay
+                    .w(px(VIEWPORT_WIDTH))
+                    .h(px(VIEWPORT_HEIGHT))
+                    .occlude()
+            } else {
+                overlay
+            }
+        }
+    }
+
     /// A page of its own view: a list of 40 rows of 20 px at the top left
-    /// of the window, and a [`Counter`] below it.
+    /// of the window, and a [`Counter`] below it. The window draws the
+    /// [`Overlay`] over it.
     struct Page {
         kind: Kind,
         state: ListState,
         tint: Entity<Tint>,
         counter: Entity<Counter>,
+        overlay: Entity<Overlay>,
         painted: Painted,
     }
 
@@ -5110,31 +5139,38 @@ mod beside {
                     "list",
                     40,
                     cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-                        range.map(|_| row(&tint, &painted, cx)).collect::<Vec<_>>()
+                        range
+                            .map(|ix| row(ix, &tint, &painted, cx))
+                            .collect::<Vec<_>>()
                     }),
                 )
                 .w(px(VIEWPORT_WIDTH))
                 .h(px(VIEWPORT_HEIGHT))
                 .into_any_element(),
-                Kind::List => {
-                    crate::list(self.state.clone(), move |_, _, cx| row(&tint, &painted, cx))
-                        .w(px(VIEWPORT_WIDTH))
-                        .h(px(VIEWPORT_HEIGHT))
-                        .into_any_element()
-                }
+                Kind::List => crate::list(self.state.clone(), move |ix, _, cx| {
+                    row(ix, &tint, &painted, cx)
+                })
+                .w(px(VIEWPORT_WIDTH))
+                .h(px(VIEWPORT_HEIGHT))
+                .into_any_element(),
             };
             div().child(list).child(self.counter.clone())
         }
     }
 
-    /// A window holding a [`Page`].
+    /// A window holding a [`Page`] and an [`Overlay`] over it.
     struct Root {
         page: Entity<Page>,
+        overlay: Entity<Overlay>,
     }
 
     impl Render for Root {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().bg(rgb(0xffffff)).child(self.page.clone())
+            div()
+                .size_full()
+                .bg(rgb(0xffffff))
+                .child(self.page.clone())
+                .child(self.overlay.clone())
         }
     }
 
@@ -5142,14 +5178,17 @@ mod beside {
         let window = cx.add_window(move |_, cx| {
             let tint = cx.new(|_| Tint(0xff0000));
             let counter = cx.new(|_| Counter(0));
+            let overlay = cx.new(|_| Overlay(false));
             Root {
                 page: cx.new(|_| Page {
                     kind,
                     state: ListState::new(40, ListAlignment::Top, px(100.)),
                     tint,
                     counter,
+                    overlay: overlay.clone(),
                     painted: Painted::default(),
                 }),
+                overlay,
             }
         });
         let page = window.update(cx, |root, _, _| root.page.clone()).unwrap();
@@ -5159,11 +5198,11 @@ mod beside {
         (window, page)
     }
 
-    fn move_pointer(cx: &mut TestAppContext, window: AnyWindowHandle, y: f32) {
+    fn move_pointer(cx: &mut TestAppContext, window: AnyWindowHandle, x: f32, y: f32) {
         with_window(cx, window, |window, cx| {
             window.dispatch_event(
                 crate::PlatformInput::MouseMove(MouseMoveEvent {
-                    position: point(px(20.), px(y)),
+                    position: point(px(x), px(y)),
                     pressed_button: None,
                     modifiers: Default::default(),
                 }),
@@ -5236,7 +5275,7 @@ mod beside {
 
     fn a_model_rows_read_is_drawn_when_a_view_beside_changes(cx: &mut TestAppContext, kind: Kind) {
         let (window, page) = open(cx, kind);
-        move_pointer(cx, window, 300.);
+        move_pointer(cx, window, 20., 300.);
         composite(cx, window);
         let (tint, painted) = page.update(cx, |page, _| (page.tint.clone(), page.painted.clone()));
         assert_eq!(painted.tint.get(), 0xff0000);
@@ -5269,6 +5308,135 @@ mod beside {
             return;
         }
         a_model_rows_read_is_drawn_when_a_view_beside_changes(cx, Kind::List);
+    }
+
+    fn a_carried_hovered_row_is_drawn_unhovered_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+        kind: Kind,
+    ) {
+        let (window, page) = open(cx, kind);
+        move_pointer(cx, window, 20., 50.);
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Bypass));
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Repaint));
+        let painted = page.update(cx, |page, _| page.painted.clone());
+        assert!(painted.hovered.borrow().contains(&4));
+        // Row 4 stays under the pointer: the layer carries it.
+        assert_eq!(wheel(cx, window, -2.), Some(Decision::Composite));
+        assert!(painted.hovered.borrow().contains(&4));
+
+        // Beside the row's hitbox, still over the list.
+        move_pointer(cx, window, 150., 50.);
+        change_beside(cx, window, &page, |_| {});
+        assert!(
+            !painted.hovered.borrow().contains(&4),
+            "the row the pointer left is drawn unhovered"
+        );
+        assert!(!with_window(cx, window, |window, _| window.asks_for_a_frame()));
+    }
+
+    #[crate::test]
+    fn a_carried_hovered_uniform_list_row_is_drawn_unhovered_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_carried_hovered_row_is_drawn_unhovered_when_a_view_beside_changes(cx, Kind::Uniform);
+    }
+
+    #[crate::test]
+    fn a_carried_hovered_list_row_is_drawn_unhovered_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_carried_hovered_row_is_drawn_unhovered_when_a_view_beside_changes(cx, Kind::List);
+    }
+
+    fn a_carried_row_the_pointer_enters_is_drawn_hovered_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+        kind: Kind,
+    ) {
+        let (window, page) = open(cx, kind);
+        move_pointer(cx, window, 20., 50.);
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Bypass));
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Repaint));
+        let painted = page.update(cx, |page, _| page.painted.clone());
+        assert!(painted.hovered.borrow().contains(&4));
+        // Row 4 is drawn again unhovered, the rows around it are carried.
+        move_pointer(cx, window, 150., 50.);
+        change_beside(cx, window, &page, |_| {});
+        assert!(!painted.hovered.borrow().contains(&4));
+
+        move_pointer(cx, window, 20., 70.);
+        change_beside(cx, window, &page, |_| {});
+        assert!(
+            painted.hovered.borrow().contains(&5),
+            "the row the pointer entered is drawn hovered"
+        );
+        assert!(!with_window(cx, window, |window, _| window.asks_for_a_frame()));
+    }
+
+    #[crate::test]
+    fn a_carried_uniform_list_row_the_pointer_enters_is_drawn_hovered_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_carried_row_the_pointer_enters_is_drawn_hovered_when_a_view_beside_changes(
+            cx,
+            Kind::Uniform,
+        );
+    }
+
+    #[crate::test]
+    fn a_carried_list_row_the_pointer_enters_is_drawn_hovered_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_carried_row_the_pointer_enters_is_drawn_hovered_when_a_view_beside_changes(
+            cx,
+            Kind::List,
+        );
+    }
+
+    /// A uniform list's own element reads the hover of the list's hitbox,
+    /// which an overlay over the rows changes too: only a list's carried
+    /// row is drawn from its hover alone.
+    #[crate::test]
+    fn a_carried_hovered_list_row_is_drawn_unhovered_when_an_overlay_covers_it(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (window, page) = open(cx, Kind::List);
+        move_pointer(cx, window, 20., 50.);
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Bypass));
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Repaint));
+        let painted = page.update(cx, |page, _| page.painted.clone());
+        // Row 4 stays under the pointer: the layer carries it.
+        assert_eq!(wheel(cx, window, -2.), Some(Decision::Composite));
+        assert!(painted.hovered.borrow().contains(&4));
+
+        // Without a move of the pointer.
+        let overlay = page.update(cx, |page, _| page.overlay.clone());
+        cx.update(|cx| {
+            overlay.update(cx, |overlay, cx| {
+                overlay.0 = true;
+                cx.notify();
+            })
+        });
+        draw_asked_frames(cx, window);
+        assert!(
+            !painted.hovered.borrow().contains(&4),
+            "the row the overlay covers is drawn unhovered"
+        );
+        assert!(!with_window(cx, window, |window, _| window.asks_for_a_frame()));
     }
 
     /// The row a [`MeasuredPage`] measures: a view as tall as it says.
@@ -5351,7 +5519,7 @@ mod beside {
         draw(cx, window);
         draw(cx, window);
         if promote {
-            move_pointer(cx, window, 300.);
+            move_pointer(cx, window, 20., 300.);
             composite(cx, window);
         }
         let (sizer, counter, height) = page.update(cx, |page, _| {

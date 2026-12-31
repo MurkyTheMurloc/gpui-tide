@@ -1240,7 +1240,12 @@ fn carry_prepaint_rows(window: &mut Window, id: &GlobalElementId) {
 }
 
 /// Carries into the frame being drawn the paint records of the rows whose
-/// prepaint records [`carry_prepaint_rows`] carried.
+/// prepaint records [`carry_prepaint_rows`] carried. The hovers the rows
+/// the list shows were painted by go to the views around the list, as
+/// painting them reads them: so that a view drawn from last frame around a
+/// view beside the list is built again when they change, as after a frame
+/// that painted the rows (see [`reuse::carry_paint`]). A row the list does
+/// not show is checked again before it shows, as [`check_hovers`] says.
 fn carry_paint_rows(window: &mut Window, id: &GlobalElementId) {
     let scale_factor = window.scale_factor();
     let Some(layer) = window.fast_layers.layers.get_mut(id) else {
@@ -1254,13 +1259,22 @@ fn carry_paint_rows(window: &mut Window, id: &GlobalElementId) {
     }
     let carried = frame.carried.clone();
     let leaving = frame.leaving.clone();
+    let visible = frame.visible.clone();
     let (translation, viewport) = (frame.translation, frame.viewport);
     let last_translation = layer.rows.last_translation;
     let mut rows = mem::take(&mut layer.rows.rows);
+    let read_hovers = !window.retained_state.subtree_stack.is_empty();
     for ix in &carried {
         let Some(row) = rows.get_mut(ix) else {
             continue;
         };
+        if read_hovers && !row.hovers.is_empty() && visible.contains(ix) && !leaving.contains(ix) {
+            window.take_hover_reads();
+            window
+                .retained_state
+                .hover_dependencies
+                .extend_from_slice(&row.hovers);
+        }
         let delta = row.delta(translation, scale_factor);
         // The rendered frame holds the row's debug bounds where it showed.
         let scrolled = last_translation.map_or(delta, |last| delta - row.delta(last, scale_factor));
