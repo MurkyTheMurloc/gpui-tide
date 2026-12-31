@@ -125,9 +125,35 @@ pub(crate) fn carry_prepaint_records(
     start..window.prepaint_index()
 }
 
+/// Reads again what the content of the layer of the container `id` read
+/// when it was prepainted and painted, on a frame that composites it
+/// without prepainting or painting it: so that the window keeps tracking
+/// them and their changes still draw a frame, as a list's layer does for
+/// its rows (`lists::keep_reads`). Read in place, as painting the content
+/// reads them: see [`App::finish_recording_dependencies_in_place`]. The
+/// views drawn in the content are not read here: they render as the view
+/// holding the container lays out, and a frame that composites the layer
+/// lays them out from their kept layouts, which reads again what they
+/// read, them included (`reuse_kept_layout`), or renders them.
+pub(crate) fn carry_reads(window: &Window, cx: &mut App, id: &GlobalElementId) {
+    let Some(record) = window
+        .fast_layers
+        .layers
+        .get(id)
+        .and_then(|layer| layer.record.as_ref())
+    else {
+        return;
+    };
+    cx.replay_dependencies_in_place(&record.dependencies);
+}
+
 /// Carries the paint records of the content of the layer of the container
 /// `id` into the frame being drawn, where painting the content would add
-/// them: what [`carry_prepaint`] carried the prepaint records of.
+/// them: what [`carry_prepaint`] carried the prepaint records of. The
+/// hovers the content was painted by go to the views around the container,
+/// as painting it reads them: so that a view drawn from last frame around
+/// a view beside the container is built again when they change, as after a
+/// frame that painted the layer.
 pub(crate) fn carry_paint(window: &mut Window, id: &GlobalElementId) {
     let frame = window.fast_layers.frame;
     let Some(layer) = window.fast_layers.layers.get_mut(id) else {
@@ -137,6 +163,17 @@ pub(crate) fn carry_paint(window: &mut Window, id: &GlobalElementId) {
         return;
     };
     let range = record.paint_range.clone();
+    let hovers = record.hovers.clone();
+    if !hovers.is_empty() && !window.retained_state.subtree_stack.is_empty() {
+        window.take_hover_reads();
+        window
+            .retained_state
+            .hover_dependencies
+            .extend_from_slice(&hovers);
+    }
+    let Some(layer) = window.fast_layers.layers.get_mut(id) else {
+        return;
+    };
     let delta = layer.input.stale;
     let scrolled = layer.input.scrolled;
     let viewport = layer.input.viewport;

@@ -2955,3 +2955,203 @@ fn a_cached_view_is_built_again_unless_only_cached_views_in_it_changed() {
     );
     nested.assert_full_redraw_draws(&drawn);
 }
+
+/// A cached view drawn from last frame around a notified cached view in it,
+/// in a frame that builds the view around it again, keeps its window told of
+/// what it read: a view in it that the frame did not build, notified later,
+/// is drawn again by the frame the window draws for it, with no frame drawn
+/// by hand.
+#[test]
+fn a_view_in_a_cached_view_drawn_around_another_is_drawn_again_when_notified() {
+    let mut nested = Nested::new();
+    let [first, second] = nested.cells.clone();
+    let before = nested.builds();
+    nested
+        .window
+        .update(&mut nested.cx, |_, _, cx| {
+            cx.notify();
+            first.update(cx, |swatch, cx| {
+                swatch.red = true;
+                cx.notify();
+            });
+        })
+        .unwrap();
+    assert_eq!(
+        nested.builds()[..4],
+        [before[0], before[1], before[2] + 1, before[3]],
+        "the shell and the panel were drawn around the first cell"
+    );
+
+    nested.paint(&second, true);
+    assert_eq!(
+        nested.builds()[3],
+        before[3] + 1,
+        "the second cell is drawn again"
+    );
+    let asks = nested
+        .window
+        .update(&mut nested.cx, |_, window, _| window.asks_for_a_frame())
+        .unwrap();
+    assert!(!asks, "and the window asks for no frame after it");
+}
+
+/// A model a [`TintedCell`] reads only as it is painted.
+struct Tint(u32);
+
+/// A cell that paints a canvas in the colour of its tint, once it has one,
+/// reading the tint only as it is painted, and notes what it painted.
+struct TintedCell {
+    tint: Option<Entity<Tint>>,
+    painted: Rc<Cell<u32>>,
+}
+
+impl Render for TintedCell {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let canvas = self.tint.clone().map(|tint| {
+            let painted = self.painted.clone();
+            crate::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    let color = tint.read(cx).0;
+                    painted.set(color);
+                    window.paint_quad(crate::fill(bounds, crate::rgb(color)));
+                },
+            )
+            .size_full()
+        });
+        div().size_full().children(canvas)
+    }
+}
+
+/// Two cached cells side by side.
+struct CellPair {
+    cells: [Entity<TintedCell>; 2],
+}
+
+impl Render for CellPair {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .children(self.cells.iter().map(|cell| {
+                cell.clone()
+                    .cached(StyleRefinement::default().w(px(50.)).h(px(20.)))
+            }))
+    }
+}
+
+/// The pair, cached.
+struct PairScreen {
+    pair: Entity<CellPair>,
+}
+
+impl Render for PairScreen {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(300.)).child(
+            self.pair
+                .clone()
+                .cached(StyleRefinement::default().w(px(100.)).h(px(20.))),
+        )
+    }
+}
+
+/// What a cell read only as it was painted, when it was built again inside a
+/// cached view drawn around it from last frame, stays that view's: drawn
+/// again around the other cell later, it keeps its window told of it, and
+/// a change of it draws the cell again.
+#[test]
+fn a_model_a_spliced_cell_reads_only_in_paint_keeps_drawing_it() {
+    let mut cx = TestAppContext::single();
+    let painted = Rc::new(Cell::new(0));
+    let tint = cx.new(|_| Tint(0xff0000));
+    let window = cx.add_window({
+        let painted = painted.clone();
+        move |_, cx| {
+            let mut cell = || {
+                cx.new(|_| TintedCell {
+                    tint: None,
+                    painted: painted.clone(),
+                })
+            };
+            let cells = [cell(), cell()];
+            PairScreen {
+                pair: cx.new(|_| CellPair { cells }),
+            }
+        }
+    });
+    let [first, second] = window
+        .update(&mut cx, |screen, _, cx| screen.pair.read(cx).cells.clone())
+        .unwrap();
+    cx.run_until_parked();
+
+    // The first cell starts reading the tint, the pair drawn around it.
+    first.update(&mut cx, |cell, cx| {
+        cell.tint = Some(tint.clone());
+        cx.notify();
+    });
+    assert_eq!(painted.get(), 0xff0000);
+    // The pair drawn around the second cell.
+    second.update(&mut cx, |_, cx| cx.notify());
+
+    tint.update(&mut cx, |tint, cx| {
+        tint.0 = 0x00ff00;
+        cx.notify();
+    });
+    assert_eq!(painted.get(), 0x00ff00, "the first cell is painted again");
+    let asks = window
+        .update(&mut cx, |_, window, _| window.asks_for_a_frame())
+        .unwrap();
+    assert!(!asks, "and the window asks for no frame after it");
+}
+
+/// A view drawing, deferred, something that defers in turn a canvas in the
+/// colour of a tint it reads only as it is painted, and notes what it
+/// painted.
+struct NestedDeferred {
+    tint: Entity<Tint>,
+    painted: Rc<Cell<u32>>,
+}
+
+impl Render for NestedDeferred {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let tint = self.tint.clone();
+        let painted = self.painted.clone();
+        let canvas = crate::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                let color = tint.read(cx).0;
+                painted.set(color);
+                window.paint_quad(crate::fill(bounds, crate::rgb(color)));
+            },
+        )
+        .size(px(20.));
+        div().size(px(100.)).child(crate::deferred(
+            div().size(px(50.)).child(crate::deferred(canvas)),
+        ))
+    }
+}
+
+/// What something deferred from what a view deferred reads is the view's:
+/// a change of it draws the view again, and the canvas with it.
+#[test]
+fn what_a_nested_deferred_draw_reads_draws_its_view_again() {
+    let mut cx = TestAppContext::single();
+    let painted = Rc::new(Cell::new(0));
+    let tint = cx.new(|_| Tint(0xff0000));
+    let window = cx.add_window({
+        let (tint, painted) = (tint.clone(), painted.clone());
+        move |_, _| NestedDeferred { tint, painted }
+    });
+    cx.run_until_parked();
+    assert_eq!(painted.get(), 0xff0000);
+
+    tint.update(&mut cx, |tint, cx| {
+        tint.0 = 0x00ff00;
+        cx.notify();
+    });
+    assert_eq!(painted.get(), 0x00ff00, "the canvas is painted again");
+    let asks = window
+        .update(&mut cx, |_, window, _| window.asks_for_a_frame())
+        .unwrap();
+    assert!(!asks, "and the window asks for no frame after it");
+}

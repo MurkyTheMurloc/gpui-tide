@@ -5028,3 +5028,783 @@ mod layout_states {
         }
     }
 }
+
+/// A list whose layer composites, beside a view that changes in the same
+/// update as something the list's rows read or how they are hovered: the
+/// view holding the list is built again, not drawn from last frame around
+/// the view beside it with the rows as they were.
+mod beside {
+    use super::{
+        Decision, ROW_HEIGHT, VIEWPORT_HEIGHT, VIEWPORT_WIDTH, decision, draw, with_window,
+    };
+    use crate::InteractiveElement as _;
+    use crate::{
+        AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement,
+        ListAlignment, ListState, MouseMoveEvent, ParentElement as _, Render, ScrollDelta,
+        ScrollEvent, Styled as _, TestAppContext, TouchPhase, Window, canvas, div, point, px, rgb,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeSet,
+        rc::Rc,
+    };
+
+    /// A colour the rows paint with.
+    struct Tint(u32);
+
+    /// A view drawn beside the list.
+    struct Counter(u32);
+
+    impl Render for Counter {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(10.)).h(px(10.)).bg(rgb(self.0))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Uniform,
+        List,
+    }
+
+    /// What the rows painted: the tint, and the rows painted hovered.
+    #[derive(Clone, Default)]
+    struct Painted {
+        tint: Rc<Cell<u32>>,
+        hovered: Rc<RefCell<BTreeSet<usize>>>,
+    }
+
+    /// A row: painted in the tint, read as the row renders, and over it
+    /// green where its hitbox, the left half of the row, is hovered.
+    fn row(ix: usize, tint: &Entity<Tint>, painted: &Painted, cx: &App) -> AnyElement {
+        let color = tint.read(cx).0;
+        let painted = painted.clone();
+        div()
+            .w(px(VIEWPORT_WIDTH))
+            .h(px(ROW_HEIGHT))
+            .child(
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, crate::HitboxBehavior::Normal),
+                    move |bounds, hitbox, window, _| {
+                        painted.tint.set(color);
+                        window.paint_quad(crate::fill(bounds, rgb(color)));
+                        if hitbox.is_hovered(window) {
+                            painted.hovered.borrow_mut().insert(ix);
+                            window.paint_quad(crate::fill(bounds, rgb(0x00ff00)));
+                        } else {
+                            painted.hovered.borrow_mut().remove(&ix);
+                        }
+                    },
+                )
+                .w(px(VIEWPORT_WIDTH / 2.))
+                .h_full(),
+            )
+            .into_any_element()
+    }
+
+    /// A view over the list that, shown, takes the pointer from the rows.
+    struct Overlay(bool);
+
+    impl Render for Overlay {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let overlay = div().absolute().top_0().left_0();
+            if self.0 {
+                overlay
+                    .w(px(VIEWPORT_WIDTH))
+                    .h(px(VIEWPORT_HEIGHT))
+                    .occlude()
+            } else {
+                overlay
+            }
+        }
+    }
+
+    /// A page of its own view: a list of 40 rows of 20 px at the top left
+    /// of the window, and a [`Counter`] below it. The window draws the
+    /// [`Overlay`] over it.
+    struct Page {
+        kind: Kind,
+        state: ListState,
+        tint: Entity<Tint>,
+        counter: Entity<Counter>,
+        overlay: Entity<Overlay>,
+        painted: Painted,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (tint, painted) = (self.tint.clone(), self.painted.clone());
+            let list = match self.kind {
+                Kind::Uniform => crate::uniform_list(
+                    "list",
+                    40,
+                    cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|ix| row(ix, &tint, &painted, cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .w(px(VIEWPORT_WIDTH))
+                .h(px(VIEWPORT_HEIGHT))
+                .into_any_element(),
+                Kind::List => crate::list(self.state.clone(), move |ix, _, cx| {
+                    row(ix, &tint, &painted, cx)
+                })
+                .w(px(VIEWPORT_WIDTH))
+                .h(px(VIEWPORT_HEIGHT))
+                .into_any_element(),
+            };
+            div().child(list).child(self.counter.clone())
+        }
+    }
+
+    /// A window holding a [`Page`] and an [`Overlay`] over it.
+    struct Root {
+        page: Entity<Page>,
+        overlay: Entity<Overlay>,
+    }
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .bg(rgb(0xffffff))
+                .child(self.page.clone())
+                .child(self.overlay.clone())
+        }
+    }
+
+    fn open(cx: &mut TestAppContext, kind: Kind) -> (AnyWindowHandle, Entity<Page>) {
+        let window = cx.add_window(move |_, cx| {
+            let tint = cx.new(|_| Tint(0xff0000));
+            let counter = cx.new(|_| Counter(0));
+            let overlay = cx.new(|_| Overlay(false));
+            Root {
+                page: cx.new(|_| Page {
+                    kind,
+                    state: ListState::new(40, ListAlignment::Top, px(100.)),
+                    tint,
+                    counter,
+                    overlay: overlay.clone(),
+                    painted: Painted::default(),
+                }),
+                overlay,
+            }
+        });
+        let page = window.update(cx, |root, _, _| root.page.clone()).unwrap();
+        let window = window.into();
+        draw(cx, window);
+        draw(cx, window);
+        (window, page)
+    }
+
+    fn move_pointer(cx: &mut TestAppContext, window: AnyWindowHandle, x: f32, y: f32) {
+        with_window(cx, window, |window, cx| {
+            window.dispatch_event(
+                crate::PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(x), px(y)),
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }),
+                cx,
+            );
+        });
+    }
+
+    /// Scrolls by `dy` with the wheel at y 50, draws the frame that follows,
+    /// and returns what the list decided in it.
+    fn wheel(cx: &mut TestAppContext, window: AnyWindowHandle, dy: f32) -> Option<Decision> {
+        let frame = with_window(cx, window, |window, _| window.fast_layers.frame);
+        with_window(cx, window, |window, cx| {
+            window.dispatch_event(
+                crate::PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(20.), px(50.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    modifiers: Default::default(),
+                    touch_phase: TouchPhase::Moved,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        });
+        if with_window(cx, window, |window, _| window.fast_layers.frame) == frame {
+            draw(cx, window);
+        }
+        decision(cx, window)
+    }
+
+    /// Draws the frames the window asks for until it asks for none.
+    fn draw_asked_frames(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        for _ in 0..8 {
+            if !with_window(cx, window, |window, _| window.asks_for_a_frame()) {
+                return;
+            }
+            with_window(cx, window, |window, cx| window.simulate_next_frame(cx));
+            if with_window(cx, window, |window, _| window.invalidator.is_dirty()) {
+                draw(cx, window);
+            }
+        }
+    }
+
+    /// Changes `change` and the counter beside the list in one update, and
+    /// draws the frames that follow.
+    fn change_beside(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        page: &Entity<Page>,
+        change: impl FnOnce(&mut App),
+    ) {
+        let counter = page.update(cx, |page, _| page.counter.clone());
+        cx.update(|cx| {
+            counter.update(cx, |counter, cx| {
+                counter.0 = 0x0000ff;
+                cx.notify();
+            });
+            change(cx);
+        });
+        draw_asked_frames(cx, window);
+    }
+
+    /// Promotes the list with the wheel at y 50 and composites it once.
+    fn composite(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Bypass));
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Repaint));
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Composite));
+        assert!(!with_window(cx, window, |window, _| window.asks_for_a_frame()));
+    }
+
+    fn a_model_rows_read_is_drawn_when_a_view_beside_changes(cx: &mut TestAppContext, kind: Kind) {
+        let (window, page) = open(cx, kind);
+        move_pointer(cx, window, 20., 300.);
+        composite(cx, window);
+        let (tint, painted) = page.update(cx, |page, _| (page.tint.clone(), page.painted.clone()));
+        assert_eq!(painted.tint.get(), 0xff0000);
+
+        change_beside(cx, window, &page, |cx| {
+            tint.update(cx, |tint, cx| {
+                tint.0 = 0x00ff00;
+                cx.notify();
+            })
+        });
+        assert_eq!(
+            painted.tint.get(),
+            0x00ff00,
+            "the rows are painted with the new tint"
+        );
+        assert!(!with_window(cx, window, |window, _| window.asks_for_a_frame()));
+    }
+
+    #[crate::test]
+    fn a_model_uniform_list_rows_read_is_drawn_when_a_view_beside_changes(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_model_rows_read_is_drawn_when_a_view_beside_changes(cx, Kind::Uniform);
+    }
+
+    #[crate::test]
+    fn a_model_list_rows_read_is_drawn_when_a_view_beside_changes(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_model_rows_read_is_drawn_when_a_view_beside_changes(cx, Kind::List);
+    }
+
+    fn a_carried_hovered_row_is_drawn_unhovered_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+        kind: Kind,
+    ) {
+        let (window, page) = open(cx, kind);
+        move_pointer(cx, window, 20., 50.);
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Bypass));
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Repaint));
+        let painted = page.update(cx, |page, _| page.painted.clone());
+        assert!(painted.hovered.borrow().contains(&4));
+        // Row 4 stays under the pointer: the layer carries it.
+        assert_eq!(wheel(cx, window, -2.), Some(Decision::Composite));
+        assert!(painted.hovered.borrow().contains(&4));
+
+        // Beside the row's hitbox, still over the list.
+        move_pointer(cx, window, 150., 50.);
+        change_beside(cx, window, &page, |_| {});
+        assert!(
+            !painted.hovered.borrow().contains(&4),
+            "the row the pointer left is drawn unhovered"
+        );
+        assert!(!with_window(cx, window, |window, _| window.asks_for_a_frame()));
+    }
+
+    #[crate::test]
+    fn a_carried_hovered_uniform_list_row_is_drawn_unhovered_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_carried_hovered_row_is_drawn_unhovered_when_a_view_beside_changes(cx, Kind::Uniform);
+    }
+
+    #[crate::test]
+    fn a_carried_hovered_list_row_is_drawn_unhovered_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_carried_hovered_row_is_drawn_unhovered_when_a_view_beside_changes(cx, Kind::List);
+    }
+
+    fn a_carried_row_the_pointer_enters_is_drawn_hovered_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+        kind: Kind,
+    ) {
+        let (window, page) = open(cx, kind);
+        move_pointer(cx, window, 20., 50.);
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Bypass));
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Repaint));
+        let painted = page.update(cx, |page, _| page.painted.clone());
+        assert!(painted.hovered.borrow().contains(&4));
+        // Row 4 is drawn again unhovered, the rows around it are carried.
+        move_pointer(cx, window, 150., 50.);
+        change_beside(cx, window, &page, |_| {});
+        assert!(!painted.hovered.borrow().contains(&4));
+
+        move_pointer(cx, window, 20., 70.);
+        change_beside(cx, window, &page, |_| {});
+        assert!(
+            painted.hovered.borrow().contains(&5),
+            "the row the pointer entered is drawn hovered"
+        );
+        assert!(!with_window(cx, window, |window, _| window.asks_for_a_frame()));
+    }
+
+    #[crate::test]
+    fn a_carried_uniform_list_row_the_pointer_enters_is_drawn_hovered_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_carried_row_the_pointer_enters_is_drawn_hovered_when_a_view_beside_changes(
+            cx,
+            Kind::Uniform,
+        );
+    }
+
+    #[crate::test]
+    fn a_carried_list_row_the_pointer_enters_is_drawn_hovered_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_carried_row_the_pointer_enters_is_drawn_hovered_when_a_view_beside_changes(
+            cx,
+            Kind::List,
+        );
+    }
+
+    /// A uniform list's own element reads the hover of the list's hitbox,
+    /// which an overlay over the rows changes too: only a list's carried
+    /// row is drawn from its hover alone.
+    #[crate::test]
+    fn a_carried_hovered_list_row_is_drawn_unhovered_when_an_overlay_covers_it(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (window, page) = open(cx, Kind::List);
+        move_pointer(cx, window, 20., 50.);
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Bypass));
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Repaint));
+        let painted = page.update(cx, |page, _| page.painted.clone());
+        // Row 4 stays under the pointer: the layer carries it.
+        assert_eq!(wheel(cx, window, -2.), Some(Decision::Composite));
+        assert!(painted.hovered.borrow().contains(&4));
+
+        // Without a move of the pointer.
+        let overlay = page.update(cx, |page, _| page.overlay.clone());
+        cx.update(|cx| {
+            overlay.update(cx, |overlay, cx| {
+                overlay.0 = true;
+                cx.notify();
+            })
+        });
+        draw_asked_frames(cx, window);
+        assert!(
+            !painted.hovered.borrow().contains(&4),
+            "the row the overlay covers is drawn unhovered"
+        );
+        assert!(!with_window(cx, window, |window, _| window.asks_for_a_frame()));
+    }
+
+    /// The row a [`MeasuredPage`] measures: a view as tall as it says.
+    struct Sizer(f32);
+
+    impl Render for Sizer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(VIEWPORT_WIDTH)).h(px(self.0))
+        }
+    }
+
+    /// A page whose uniform list takes its row height from its last row, a
+    /// [`Sizer`] far below the rows the layer holds; the other rows record
+    /// the height they are painted with. A [`Counter`] is below the list.
+    struct MeasuredPage {
+        sizer: Entity<Sizer>,
+        counter: Entity<Counter>,
+        height: Rc<Cell<f32>>,
+    }
+
+    impl Render for MeasuredPage {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (sizer, height) = (self.sizer.clone(), self.height.clone());
+            let list = crate::uniform_list(
+                "list",
+                40,
+                cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+                    range
+                        .map(|ix| {
+                            if ix == 39 {
+                                return sizer.clone().into_any_element();
+                            }
+                            let height = height.clone();
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, _, _| {
+                                    height.set(f32::from(bounds.size.height));
+                                },
+                            )
+                            .w(px(VIEWPORT_WIDTH))
+                            .h_full()
+                            .into_any_element()
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .with_width_from_item(Some(39))
+            .w(px(VIEWPORT_WIDTH))
+            .h(px(VIEWPORT_HEIGHT));
+            div().child(list).child(self.counter.clone())
+        }
+    }
+
+    /// A window holding a [`MeasuredPage`].
+    struct MeasuredRoot {
+        page: Entity<MeasuredPage>,
+    }
+
+    impl Render for MeasuredRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(rgb(0xffffff)).child(self.page.clone())
+        }
+    }
+
+    /// Opens a [`MeasuredPage`], composites its list once if `promote`, and
+    /// changes the measured row's height and the counter in one update.
+    fn a_measured_row_view_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+        promote: bool,
+    ) {
+        let window = cx.add_window(|_, cx| MeasuredRoot {
+            page: cx.new(|cx| MeasuredPage {
+                sizer: cx.new(|_| Sizer(ROW_HEIGHT)),
+                counter: cx.new(|_| Counter(0)),
+                height: Rc::default(),
+            }),
+        });
+        let page = window.update(cx, |root, _, _| root.page.clone()).unwrap();
+        let window: AnyWindowHandle = window.into();
+        draw(cx, window);
+        draw(cx, window);
+        if promote {
+            move_pointer(cx, window, 20., 300.);
+            composite(cx, window);
+        }
+        let (sizer, counter, height) = page.update(cx, |page, _| {
+            (
+                page.sizer.clone(),
+                page.counter.clone(),
+                page.height.clone(),
+            )
+        });
+        assert_eq!(height.get(), ROW_HEIGHT);
+
+        cx.update(|cx| {
+            counter.update(cx, |counter, cx| {
+                counter.0 = 0x0000ff;
+                cx.notify();
+            });
+            sizer.update(cx, |sizer, cx| {
+                sizer.0 = 30.;
+                cx.notify();
+            });
+        });
+        draw_asked_frames(cx, window);
+        assert_eq!(
+            height.get(),
+            30.,
+            "the rows take the measured row's new height"
+        );
+        assert!(!with_window(cx, window, |window, _| window.asks_for_a_frame()));
+    }
+
+    #[crate::test]
+    fn a_measured_row_view_is_drawn_when_a_view_beside_the_list_changes(cx: &mut TestAppContext) {
+        a_measured_row_view_is_drawn_when_a_view_beside_changes(cx, false);
+    }
+
+    #[crate::test]
+    fn a_measured_row_view_the_layer_does_not_hold_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_measured_row_view_is_drawn_when_a_view_beside_changes(cx, true);
+    }
+
+    /// A model a page writes on every render, as a sidebar writes the items
+    /// its rows show into a model they read: `count`, beside the `height` of
+    /// the row its list measures.
+    struct Written {
+        count: u32,
+        height: f32,
+    }
+
+    /// A view drawn before a [`WritingPage`] that, once it `grow`s, writes
+    /// the measured row's height into [`Written`] as it draws, as a
+    /// component writes its props into the state of another.
+    struct Writer {
+        written: Entity<Written>,
+        grow: bool,
+    }
+
+    impl Render for Writer {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if self.grow {
+                self.written.update(cx, |written, _| written.height = 40.);
+            }
+            div()
+        }
+    }
+
+    /// What the row a [`WritingPage`] measures reads.
+    #[derive(Clone, Copy)]
+    enum MeasuredReads {
+        /// [`Written`], the model the page writes on every render, for its
+        /// height.
+        Written,
+        /// The list's scroll state, as an element tracking the list's
+        /// scroll handle does.
+        ScrollState,
+        /// [`Written`], which the row also writes as it renders.
+        WritesWritten,
+    }
+
+    /// A page that writes [`Written`] on every render, with a uniform list
+    /// that takes its row height from its last row, which reads `reads`.
+    /// `measured` counts the renders of that row, `height` is the height
+    /// the other rows are painted with. The window draws the [`Writer`]
+    /// before the page.
+    struct WritingPage {
+        written: Entity<Written>,
+        writer: Entity<Writer>,
+        handle: crate::UniformListScrollHandle,
+        reads: MeasuredReads,
+        measured: Rc<Cell<usize>>,
+        height: Rc<Cell<f32>>,
+    }
+
+    impl Render for WritingPage {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            use crate::StatefulInteractiveElement as _;
+            self.written.update(cx, |written, _| written.count += 1);
+            let (written, measured, height, reads) = (
+                self.written.clone(),
+                self.measured.clone(),
+                self.height.clone(),
+                self.reads,
+            );
+            let scroll = self.handle.0.borrow().base_handle.clone();
+            crate::uniform_list(
+                "list",
+                40,
+                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|ix| {
+                            if ix != 39 {
+                                let height = height.clone();
+                                return canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, _, _| {
+                                        height.set(f32::from(bounds.size.height));
+                                    },
+                                )
+                                .w(px(VIEWPORT_WIDTH))
+                                .h_full()
+                                .into_any_element();
+                            }
+                            measured.set(measured.get() + 1);
+                            let row = div().w(px(VIEWPORT_WIDTH)).h(px(ROW_HEIGHT));
+                            match reads {
+                                MeasuredReads::Written => div()
+                                    .w(px(VIEWPORT_WIDTH))
+                                    .h(px(written.read(cx).height))
+                                    .into_any_element(),
+                                MeasuredReads::ScrollState => {
+                                    row.id("measured").track_scroll(&scroll).into_any_element()
+                                }
+                                MeasuredReads::WritesWritten => {
+                                    written.update(cx, |written, _| written.count += 1);
+                                    row.into_any_element()
+                                }
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.handle)
+            .with_width_from_item(Some(39))
+            .w(px(VIEWPORT_WIDTH))
+            .h(px(VIEWPORT_HEIGHT))
+        }
+    }
+
+    /// A window holding a [`Writer`] and, after it, a [`WritingPage`].
+    struct WritingRoot {
+        writer: Entity<Writer>,
+        page: Entity<WritingPage>,
+    }
+
+    impl Render for WritingRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(self.writer.clone())
+                .child(self.page.clone())
+        }
+    }
+
+    /// Opens a [`WritingPage`] whose measured row reads `reads`, and
+    /// composites its list.
+    fn open_writing(
+        cx: &mut TestAppContext,
+        reads: MeasuredReads,
+    ) -> (AnyWindowHandle, Entity<WritingPage>) {
+        let window = cx.add_window(|_, cx| {
+            let written = cx.new(|_| Written {
+                count: 0,
+                height: ROW_HEIGHT,
+            });
+            let writer = cx.new(|_| Writer {
+                written: written.clone(),
+                grow: false,
+            });
+            WritingRoot {
+                writer: writer.clone(),
+                page: cx.new(|_| WritingPage {
+                    written,
+                    writer,
+                    handle: crate::UniformListScrollHandle::new(),
+                    reads,
+                    measured: Rc::default(),
+                    height: Rc::default(),
+                }),
+            }
+        });
+        let page = window.update(cx, |root, _, _| root.page.clone()).unwrap();
+        let window: AnyWindowHandle = window.into();
+        draw(cx, window);
+        draw(cx, window);
+        move_pointer(cx, window, 20., 300.);
+        composite(cx, window);
+        (window, page)
+    }
+
+    /// A frame that only scrolls the list lays it out, which renders the
+    /// measured row, and keeps the size the layer measured the row at.
+    #[crate::test]
+    fn a_measured_row_reading_a_model_the_page_writes_is_kept_on_a_scroll(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (window, page) = open_writing(cx, MeasuredReads::Written);
+        let measured = page.update(cx, |page, _| page.measured.clone());
+
+        measured.set(0);
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Composite));
+        assert_eq!(
+            measured.get(),
+            1,
+            "only laying the list out renders the measured row"
+        );
+    }
+
+    #[crate::test]
+    fn a_measured_row_reading_the_lists_scroll_state_is_kept_on_a_scroll_to_an_item(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (window, page) = open_writing(cx, MeasuredReads::ScrollState);
+        let (measured, handle) =
+            page.update(cx, |page, _| (page.measured.clone(), page.handle.clone()));
+
+        measured.set(0);
+        handle.scroll_to_item(9, crate::ScrollStrategy::Top);
+        draw(cx, window);
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+        assert_eq!(
+            measured.get(),
+            1,
+            "only laying the list out renders the measured row"
+        );
+    }
+
+    #[crate::test]
+    fn a_measured_row_writing_what_it_reads_is_kept_on_a_scroll(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (window, page) = open_writing(cx, MeasuredReads::WritesWritten);
+        let measured = page.update(cx, |page, _| page.measured.clone());
+
+        measured.set(0);
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Composite));
+        assert_eq!(
+            measured.get(),
+            1,
+            "only laying the list out renders the measured row"
+        );
+    }
+
+    /// A view drawn before the page changes the measured row's height as it
+    /// draws, and the page writes the same model as it renders: the rows
+    /// are painted at the height the list's layout measured.
+    #[crate::test]
+    fn a_measured_row_a_view_drawn_before_resizes_is_painted_at_its_new_height_on_a_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (window, page) = open_writing(cx, MeasuredReads::Written);
+        let (writer, height) =
+            page.update(cx, |page, _| (page.writer.clone(), page.height.clone()));
+        assert_eq!(height.get(), ROW_HEIGHT);
+
+        cx.update(|cx| {
+            writer.update(cx, |writer, cx| {
+                writer.grow = true;
+                cx.notify();
+            })
+        });
+        // The rows are painted afresh, at another height.
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Repaint));
+        draw_asked_frames(cx, window);
+        assert_eq!(height.get(), 40., "the rows are painted at the new height");
+    }
+}

@@ -25,6 +25,12 @@ impl Window {
         self.active.set(owns);
         self.hovered.set(owns);
     }
+
+    /// Whether the window asks the platform for another frame: it is dirty,
+    /// or something waits for the next frame. An idle window asks for none.
+    pub(crate) fn asks_for_a_frame(&self) -> bool {
+        self.invalidator.is_dirty() || !self.next_frame_callbacks.borrow().is_empty()
+    }
 }
 
 impl TestAppContext {

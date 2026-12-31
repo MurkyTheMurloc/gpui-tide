@@ -208,6 +208,7 @@ fn begin_scrolling_children(
                 scroll_offset,
             });
             crate::fast::layers::reuse::carry_prepaint(window, id, viewport, scroll_offset);
+            crate::fast::layers::reuse::carry_reads(window, cx, id);
         }
         Decision::Repaint => {
             let content_origin = if child_min.x == Pixels::MAX {
@@ -293,7 +294,7 @@ fn end_repainted_children(window: &mut Window, cx: &mut App) {
     policy::note_surfaces_placed(window, &painting.id);
     painting.a11y = crate::fast::a11y::capture(window, &painting.prepaint_range);
     if let Some(recording) = painting.recording.take() {
-        painting.dependencies = cx.finish_recording_dependencies(recording).all;
+        painting.dependencies = cx.finish_recording_dependencies_in_place(recording).all;
     }
     let id = painting.id.clone();
     layer_mut(window, &id).prepainted = Some(Prepainted::Repaint(painting));
@@ -338,9 +339,37 @@ fn paint_children_of_layers(
         Some(Prepainted::Composite { scroll_offset, .. }) => {
             if let Some(id) = id {
                 crate::fast::layers::reuse::carry_paint(window, id);
+                // Before compositing, which drops the record where it draws
+                // the content into the frame instead.
+                hover_changed_after_prepaint(window, id);
                 composite(window, id, scroll_offset);
             }
         }
+    }
+}
+
+/// Asks for another frame when the content of the layer of `id`, just
+/// composited, was painted by hovers the frame's hit test finds changed. The
+/// decision to composite checked them against the last frame's hit test, as
+/// prepaint comes before the frame hit tests the pointer; a scroll under a
+/// pointer that does not move brings another element under it. The views
+/// around the container are built again on that frame, as for a reused view
+/// whose hovers changed, and the container, its hovers changed, paints its
+/// layer afresh. Asked for without an animation frame, which would keep the
+/// content off its layer.
+fn hover_changed_after_prepaint(window: &mut Window, id: &GlobalElementId) {
+    let changed = window
+        .fast_layers
+        .layers
+        .get(id)
+        .and_then(|layer| layer.record.as_ref())
+        .is_some_and(|record| !window.hovers_unchanged(&record.hovers));
+    if changed {
+        let state = &mut window.retained_state;
+        state
+            .subtrees_dirty_next_frame
+            .extend(state.subtree_stack.iter().cloned());
+        window.invalidator.set_dirty(true);
     }
 }
 
@@ -864,7 +893,7 @@ fn repaint(
         .painting
         .take()
         .expect("the layer being painted");
-    let paint_dependencies = cx.finish_recording_dependencies(recording).all;
+    let paint_dependencies = cx.finish_recording_dependencies_in_place(recording).all;
     window.take_hover_reads();
     let hovers: Rc<[_]> = window.retained_state.hover_dependencies[hovers_start..].into();
     let paint_end = window.paint_index();

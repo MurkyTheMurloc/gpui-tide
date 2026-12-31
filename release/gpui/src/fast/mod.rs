@@ -23,6 +23,7 @@ pub(crate) mod dependencies;
 pub(crate) mod dispatch;
 pub(crate) mod dynamic_textures;
 pub(crate) mod em_metrics;
+pub(crate) mod focus_phase;
 pub(crate) mod global_id;
 pub(crate) mod glyphs;
 pub(crate) mod idle;

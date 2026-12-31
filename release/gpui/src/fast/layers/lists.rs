@@ -316,6 +316,10 @@ struct Measured {
     size: Size<Pixels>,
     rem_size: Pixels,
     text_style: TextStyle,
+    /// What measuring the item read, the view holding the list aside: the
+    /// item is not one of the rows the layer holds, so the layer's record
+    /// does not hold it.
+    dependencies: RenderDependencies,
 }
 
 /// The rows a list renders into its layer this frame.
@@ -791,6 +795,75 @@ fn foretold_hit_test(
     hit
 }
 
+/// Lays out a uniform list's measured item, leaving what it reads to the
+/// view drawing the list as read by that view itself. The item is drawn
+/// only to be measured, never prepainted, so a view in it keeps no record
+/// and no dispatch node the view around could be drawn from last frame
+/// around: a change to what it reads builds that view again, also when a
+/// view beside the list changes in the same update.
+pub(crate) fn lay_out_measured<R>(
+    window: &mut Window,
+    cx: &mut App,
+    lay_out: impl FnOnce(&mut Window, &mut App) -> R,
+) -> R {
+    if !cx.entities.is_recording() {
+        return lay_out(window, cx);
+    }
+    let recording = cx.begin_recording_dependencies();
+    let laid_out = lay_out(window, cx);
+    cx.finish_recording_dependencies_in_place(recording);
+    laid_out
+}
+
+/// Measures a uniform list's measured item with `measure` for the layout
+/// of the list `id`, and keeps the size on the list's layer with what the
+/// item read as it was measured, the view drawing the list aside. The
+/// prepaint of the frame keeps that size unless what the item read changed
+/// since (see [`kept_item_size`]): the writes made before it was measured,
+/// by the view drawing the list as it rendered or by any other, and those
+/// the item made itself as it was measured, are in the size.
+pub(crate) fn measure_for_layout(
+    window: &mut Window,
+    cx: &mut App,
+    id: Option<&GlobalElementId>,
+    measure: impl FnOnce(&mut Window, &mut App) -> Size<Pixels>,
+) -> Size<Pixels> {
+    if !LIST_LAYERS || !COMPILED {
+        return measure(window, cx);
+    }
+    let Some(id) = id.filter(|id| window.fast_layers.layers.contains_key(*id)) else {
+        return measure(window, cx);
+    };
+    let recording = cx.begin_recording_dependencies();
+    let size = measure(window, cx);
+    let dependencies = cx.finish_recording_dependencies_in_place(recording).all;
+    // The view being laid out, which a list renders its rows as.
+    let owner = window.rendered_entity_stack.last().copied();
+    let dependencies = invalidate::without_entity(&dependencies, owner).unwrap_or(dependencies);
+    keep_measured(window, id, size, dependencies);
+    size
+}
+
+/// Keeps on the layer of the list `id` the size of its measured item and
+/// what it was measured with.
+fn keep_measured(
+    window: &mut Window,
+    id: &GlobalElementId,
+    size: Size<Pixels>,
+    dependencies: RenderDependencies,
+) {
+    let rem_size = window.rem_size();
+    let text_style = window.text_style();
+    if let Some(layer) = window.fast_layers.layers.get_mut(id) {
+        layer.rows.measured = Some(Measured {
+            size,
+            rem_size,
+            text_style,
+            dependencies,
+        });
+    }
+}
+
 /// The size of a uniform list's measured item: `measure`d, unless the
 /// frame only scrolls the list's layer, whose content, the measured item
 /// included, is then as it was (spec §8).
@@ -800,33 +873,29 @@ pub(crate) fn measure_item(
     id: Option<&GlobalElementId>,
     measure: impl FnOnce(&mut Window, &mut App) -> Size<Pixels>,
 ) -> Size<Pixels> {
-    if !LIST_LAYERS {
+    if !LIST_LAYERS || !COMPILED {
         return measure(window, cx);
     }
-    if !COMPILED || window.fast_layers.layers.is_empty() {
-        return measure(window, cx);
-    }
-    let Some(id) = id else {
+    // A list without a layer keeps no measured item.
+    let Some(id) = id.filter(|id| window.fast_layers.layers.contains_key(*id)) else {
         return measure(window, cx);
     };
     if let Some(size) = kept_item_size(window, cx, id) {
         return size;
     }
+    let recording = cx.begin_recording_dependencies();
     let size = measure(window, cx);
-    let rem_size = window.rem_size();
-    let text_style = window.text_style();
-    if let Some(layer) = window.fast_layers.layers.get_mut(id) {
-        layer.rows.measured = Some(Measured {
-            size,
-            rem_size,
-            text_style,
-        });
-    }
+    let dependencies = without_owner(
+        window,
+        cx.finish_recording_dependencies_in_place(recording).all,
+    );
+    keep_measured(window, id, size, dependencies);
     size
 }
 
 /// The measured item's size as the layer of the list `id` keeps it, if the
-/// frame only scrolls the layer.
+/// frame only scrolls the layer and nothing the item read changed since it
+/// was measured, by the list's layout this frame or before.
 fn kept_item_size(window: &Window, cx: &App, id: &GlobalElementId) -> Option<Size<Pixels>> {
     if paint::inside_layer(window) || !list_layers_active(window, cx) {
         return None;
@@ -837,6 +906,7 @@ fn kept_item_size(window: &Window, cx: &App, id: &GlobalElementId) -> Option<Siz
     if !layer.rows.list
         || measured.rem_size != window.rem_size()
         || measured.text_style != window.text_style()
+        || invalidate::changed(window, cx, &measured.dependencies, None)
     {
         return None;
     }
@@ -1052,7 +1122,7 @@ fn keep_reads(window: &mut Window, cx: &mut App, id: &GlobalElementId) {
     // What the rows read, and the views drawn in them, told apart from what
     // the list does: the rows keep it themselves.
     let start = reads_len();
-    cx.entities.extend_accessed_recorded(record.views.iter());
+    cx.entities.extend_accessed_recorded(&record.views);
     for row in window.fast_layers.layers[id].rows.rows.values() {
         cx.replay_dependencies(&row.dependencies);
     }
@@ -1210,7 +1280,12 @@ fn carry_prepaint_rows(window: &mut Window, id: &GlobalElementId) {
 }
 
 /// Carries into the frame being drawn the paint records of the rows whose
-/// prepaint records [`carry_prepaint_rows`] carried.
+/// prepaint records [`carry_prepaint_rows`] carried. The hovers the rows
+/// the list shows were painted by go to the views around the list, as
+/// painting them reads them: so that a view drawn from last frame around a
+/// view beside the list is built again when they change, as after a frame
+/// that painted the rows (see [`reuse::carry_paint`]). A row the list does
+/// not show is checked again before it shows, as [`check_hovers`] says.
 fn carry_paint_rows(window: &mut Window, id: &GlobalElementId) {
     let scale_factor = window.scale_factor();
     let Some(layer) = window.fast_layers.layers.get_mut(id) else {
@@ -1224,13 +1299,22 @@ fn carry_paint_rows(window: &mut Window, id: &GlobalElementId) {
     }
     let carried = frame.carried.clone();
     let leaving = frame.leaving.clone();
+    let visible = frame.visible.clone();
     let (translation, viewport) = (frame.translation, frame.viewport);
     let last_translation = layer.rows.last_translation;
     let mut rows = mem::take(&mut layer.rows.rows);
+    let read_hovers = !window.retained_state.subtree_stack.is_empty();
     for ix in &carried {
         let Some(row) = rows.get_mut(ix) else {
             continue;
         };
+        if read_hovers && !row.hovers.is_empty() && visible.contains(ix) && !leaving.contains(ix) {
+            window.take_hover_reads();
+            window
+                .retained_state
+                .hover_dependencies
+                .extend_from_slice(&row.hovers);
+        }
         let delta = row.delta(translation, scale_factor);
         // The rendered frame holds the row's debug bounds where it showed.
         let scrolled = last_translation.map_or(delta, |last| delta - row.delta(last, scale_factor));
@@ -1630,7 +1714,9 @@ fn finish_prepaint(window: &mut Window, cx: &mut App, id: &GlobalElementId) {
             prepaint.entities = without(entities, owner);
         }
         let rest = without(cx.entities_read_in(rest), owner);
-        let all = cx.finish_recording_dependencies(recording).all;
+        // In place, as a scroll layer's content: see
+        // `App::finish_recording_dependencies_in_place`.
+        let all = cx.finish_recording_dependencies_in_place(recording).all;
         let dependencies = without_owner(window, all.with_entities(rest));
         if let Some(frame) = frame_mut(window, id) {
             frame.dependencies = dependencies;
@@ -2800,7 +2886,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
                 row_paint_reads.insert(span.row, without(entities, owner));
             }
             let rest = without(cx.entities_read_in(rest), owner);
-            let all = cx.finish_recording_dependencies(recording).all;
+            let all = cx.finish_recording_dependencies_in_place(recording).all;
             without_owner(window, all.with_entities(rest))
         }
         None => RenderDependencies::default(),

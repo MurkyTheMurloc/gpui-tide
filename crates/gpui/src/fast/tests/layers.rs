@@ -2119,7 +2119,7 @@ mod decisions {
     use crate::{
         AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity,
         GlobalElementId, Hsla, InteractiveElement as _, IntoElement, MouseMoveEvent,
-        ParentElement as _, Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle,
+        ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle,
         StatefulInteractiveElement as _, Styled as _, TestAppContext, TouchPhase, Window,
         WindowHandle, canvas, div, point, px, rgb, size,
     };
@@ -2577,7 +2577,10 @@ mod decisions {
             .unwrap();
         draw(cx, window);
         promote(cx, window);
-        assert_eq!(scroll(cx, window, -20.), Some(Decision::Composite));
+        // The wheel brings another row under the pointer: the composited
+        // frame is followed by one painting the layer with that hover (see
+        // the test below).
+        scroll(cx, window, -20.);
         frame_after(cx, window, |cx| {
             with_window(cx, window, |window, cx| {
                 window.dispatch_event(
@@ -2591,6 +2594,1060 @@ mod decisions {
             })
         });
         assert_eq!(decision(cx, window), Some(Decision::Repaint));
+    }
+
+    /// The number of frames the window has drawn.
+    fn frames(cx: &mut TestAppContext, window: AnyWindowHandle) -> u64 {
+        with_window(cx, window, |window, _| window.fast_layers.frame)
+    }
+
+    /// The number of frames that painted a layer's content into it again.
+    fn repainted(cx: &mut TestAppContext, window: AnyWindowHandle) -> u64 {
+        with_window(cx, window, |window, _| {
+            window.layout_stats().layer_frames_repainted
+        })
+    }
+
+    /// Whether the window asks for a frame: it is dirty, or something waits
+    /// for the next frame.
+    fn asks_for_a_frame(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+        with_window(cx, window, |window, _| window.asks_for_a_frame())
+    }
+
+    /// A scroll under a pointer that does not move brings other rows under
+    /// it than those the composited layer shows hovered, which the frame
+    /// finds out only once it hit tests the pointer after prepaint. The
+    /// window asks for one more frame, drawn as the test app draws a dirty
+    /// window, which paints the layer with the hover the pointer gives now,
+    /// and for none after it.
+    #[crate::test]
+    fn a_scroll_under_a_still_pointer_is_followed_by_one_frame_showing_its_hover(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = page(cx, false);
+        let window = handle.into();
+        handle
+            .update(cx, |page, _, cx| {
+                page.hover = true;
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, window);
+        // The wheel scrolls under the pointer, over the rows.
+        promote(cx, window);
+        let (frames_before, repainted_before) = (frames(cx, window), repainted(cx, window));
+        scroll(cx, window, -20.);
+
+        assert_eq!(
+            frames(cx, window),
+            frames_before + 2,
+            "one frame follows the one the scroll drew"
+        );
+        assert_eq!(
+            repainted(cx, window),
+            repainted_before + 1,
+            "the scroll composites the layer, the frame after it paints it again"
+        );
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        assert!(!asks_for_a_frame(cx, window), "and none after it");
+        let id = scroller_id(cx, window);
+        let shown = with_window(cx, window, |window, _| {
+            let record = window.fast_layers.layers[&id].record.as_ref();
+            record.is_some_and(|record| window.hovers_unchanged(&record.hovers))
+        });
+        assert!(shown, "the layer shows the rows hovered as they are now");
+    }
+
+    /// A model the content of a scroll container reads only as it is
+    /// painted, and nothing around it.
+    struct Tint(u32);
+
+    /// What the content of a composited layer read keeps the window told of
+    /// its changes: a model the content reads only as it is painted, changed
+    /// while the window is idle after a composited frame, draws a frame,
+    /// which paints the content again.
+    #[crate::test]
+    fn a_model_composited_content_read_draws_a_frame_when_it_changes(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let tint = cx.new(|_| Tint(0xff0000));
+        let handle = page(cx, false);
+        let window = handle.into();
+        handle
+            .update(cx, |page, _, cx| {
+                let tint = tint.clone();
+                page.extra = Some(Rc::new(move || {
+                    let tint = tint.clone();
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            window.paint_quad(crate::fill(bounds, rgb(tint.read(cx).0)));
+                        },
+                    )
+                    .h(px(ROW_HEIGHT))
+                    .into_any_element()
+                }));
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, window);
+        promote(cx, window);
+        assert_eq!(scroll(cx, window, -20.), Some(Decision::Composite));
+
+        let before = frames(cx, window);
+        tint.update(cx, |tint, cx| {
+            tint.0 = 0x00ff00;
+            cx.notify();
+        });
+        assert_eq!(frames(cx, window), before + 1, "a frame is drawn");
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        assert!(!asks_for_a_frame(cx, window), "and none after it");
+    }
+
+    /// A view drawn cached inside the content of a scroll container.
+    struct Badge(u32);
+
+    impl Render for Badge {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(rgb(self.0))
+        }
+    }
+
+    /// A cached view drawn inside the content of a composited layer keeps
+    /// the window told of its changes: notified while the window is idle
+    /// after a composited frame, it draws a frame, which paints the content
+    /// again.
+    #[crate::test]
+    fn a_cached_view_in_composited_content_draws_a_frame_when_notified(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let badge = cx.new(|_| Badge(0xff0000));
+        let handle = page(cx, false);
+        let window = handle.into();
+        handle
+            .update(cx, |page, _, cx| {
+                let badge = badge.clone();
+                page.extra = Some(Rc::new(move || {
+                    badge
+                        .clone()
+                        .cached(
+                            crate::StyleRefinement::default()
+                                .w(px(200.))
+                                .h(px(ROW_HEIGHT)),
+                        )
+                        .into_any_element()
+                }));
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, window);
+        promote(cx, window);
+        assert_eq!(scroll(cx, window, -20.), Some(Decision::Composite));
+
+        let before = frames(cx, window);
+        badge.update(cx, |badge, cx| {
+            badge.0 = 0x00ff00;
+            cx.notify();
+        });
+        assert_eq!(frames(cx, window), before + 1, "a frame is drawn");
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        assert!(!asks_for_a_frame(cx, window), "and none after it");
+    }
+
+    /// A scroll that brings another row under a still pointer, composited
+    /// over a background the layer cannot be cleared with, which draws the
+    /// layer's content into the frame and drops it, is followed by one frame
+    /// showing the hover: the content drawn was painted with the old one.
+    #[crate::test]
+    fn a_hover_moved_by_a_scroll_composited_over_an_unbakeable_background_is_drawn_again(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = page(cx, false);
+        let window = handle.into();
+        handle
+            .update(cx, |page, _, cx| {
+                page.hover = true;
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, window);
+        promote(cx, window);
+        let before = frames(cx, window);
+        let entity = handle.update(cx, |_, _, cx| cx.entity()).unwrap();
+        // In one frame: the page turns translucent and the wheel scrolls a
+        // row under the pointer, and the layer is made to composite.
+        let dirty = with_window(cx, window, |window, cx| {
+            entity.update(cx, |page, cx| {
+                page.translucent = true;
+                cx.notify();
+            });
+            window.dispatch_event(
+                crate::PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(20.), px(20.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+                    modifiers: Default::default(),
+                    touch_phase: TouchPhase::Moved,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.fast_layers.forced_decision = Some(Decision::Composite);
+            window.draw(cx).clear(cx);
+            window.fast_layers.forced_decision = None;
+            window.invalidator.is_dirty()
+        });
+        assert!(dirty, "the composited frame asks for another");
+        assert_eq!(frames(cx, window), before + 2, "which is drawn");
+        assert!(!asks_for_a_frame(cx, window), "and none after it");
+    }
+
+    /// A view drawn inside the content of a composited layer, not cached,
+    /// keeps the window told of its changes: drawn again on a frame that
+    /// repaints the layer, it renders while the view holding the container
+    /// lays out, outside the layer's recording, and a frame compositing the
+    /// layer lays it out from its kept layout.
+    #[crate::test]
+    fn a_view_in_composited_content_draws_a_frame_when_notified(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let badge = cx.new(|_| Badge(0xff0000));
+        let handle = page(cx, false);
+        let window = handle.into();
+        handle
+            .update(cx, |page, _, cx| {
+                let badge = badge.clone();
+                page.extra = Some(Rc::new(move || {
+                    div()
+                        .w(px(200.))
+                        .h(px(ROW_HEIGHT))
+                        .child(badge.clone())
+                        .into_any_element()
+                }));
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, window);
+        promote(cx, window);
+        frame_after(cx, window, |cx| {
+            badge.update(cx, |badge, cx| {
+                badge.0 = 0xfe0000;
+                cx.notify();
+            })
+        });
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        assert_eq!(scroll(cx, window, -20.), Some(Decision::Composite));
+
+        let before = frames(cx, window);
+        badge.update(cx, |badge, cx| {
+            badge.0 = 0x00ff00;
+            cx.notify();
+        });
+        assert_eq!(frames(cx, window), before + 1, "a frame is drawn");
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        assert!(!asks_for_a_frame(cx, window), "and none after it");
+    }
+
+    /// Draws the frames the window asks for, as the platform would deliver
+    /// them, until it asks for none, returning how many it drew.
+    fn draw_asked_frames(cx: &mut TestAppContext, window: AnyWindowHandle) -> u64 {
+        let start = frames(cx, window);
+        for _ in 0..8 {
+            if !asks_for_a_frame(cx, window) {
+                break;
+            }
+            with_window(cx, window, |window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            if with_window(cx, window, |window, _| window.invalidator.is_dirty()) {
+                draw(cx, window);
+            }
+        }
+        frames(cx, window) - start
+    }
+
+    /// Whether the layer of the window's scroll container shows its content
+    /// hovered as the pointer hovers it now.
+    fn layer_shows_current_hovers(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+        let id = scroller_id(cx, window);
+        with_window(cx, window, |window, _| {
+            let record = window.fast_layers.layers[&id].record.as_ref();
+            record.is_some_and(|record| window.hovers_unchanged(&record.hovers))
+        })
+    }
+
+    /// A view drawn beside the scroll container of a [`CardPage`].
+    struct Counter(u32);
+
+    impl Render for Counter {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(10.)).h(px(10.)).bg(rgb(self.0))
+        }
+    }
+
+    /// A page of its own view: a 100 px tall scroll container of rows, at
+    /// y 20 of the window, whose content begins with a strip painted in the
+    /// colour of `tint`, read only as it is painted, or only as it is
+    /// prepainted if `tint_read_in_prepaint`, and a [`Counter`] below the
+    /// container, and `extra`, if any, after the strip.
+    struct CardPage {
+        handle: ScrollHandle,
+        tint: Entity<Tint>,
+        tint_read_in_prepaint: bool,
+        painted: Rc<Cell<u32>>,
+        counter: Entity<Counter>,
+        extra: Option<Rc<dyn Fn() -> AnyElement>>,
+    }
+
+    impl Render for CardPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (tint, painted) = (self.tint.clone(), self.painted.clone());
+            let in_prepaint = self.tint_read_in_prepaint.then(|| tint.clone());
+            let strip = canvas(
+                move |_, _, cx| in_prepaint.map(|tint| tint.read(cx).0),
+                move |bounds, prepainted, window, cx| {
+                    let color = prepainted.unwrap_or_else(|| tint.read(cx).0);
+                    painted.set(color);
+                    window.paint_quad(crate::fill(bounds, rgb(color)));
+                },
+            )
+            .w(px(200.))
+            .h(px(ROW_HEIGHT));
+            let rows = (0..ROWS).map(|index| {
+                div()
+                    .id(("row", index))
+                    .w(px(200.))
+                    .h(px(ROW_HEIGHT))
+                    .bg(rgb(0x100000 + index as u32 * 0x10))
+                    .child(
+                        canvas(
+                            |bounds, window, _| {
+                                window.insert_hitbox(bounds, crate::HitboxBehavior::Normal)
+                            },
+                            |bounds, hitbox, window, _| {
+                                if hitbox.is_hovered(window) {
+                                    window.paint_quad(crate::fill(bounds, rgb(0x00ff00)));
+                                }
+                            },
+                        )
+                        .size_full(),
+                    )
+            });
+            div()
+                .child(
+                    div()
+                        .id("scroller")
+                        .overflow_y_scroll()
+                        .track_scroll(&self.handle)
+                        .w(px(200.))
+                        .h(px(100.))
+                        .child(strip)
+                        .children(self.extra.as_ref().map(|extra| extra()))
+                        .children(rows),
+                )
+                .child(self.counter.clone())
+        }
+    }
+
+    /// A window holding a [`CardPage`] below a 20 px header.
+    struct Card {
+        page: Entity<CardPage>,
+        renders: Rc<Cell<u32>>,
+    }
+
+    impl Render for Card {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div()
+                .size_full()
+                .bg(rgb(0xffffff))
+                .child(div().w(px(200.)).h(px(ROW_HEIGHT)))
+                .child(self.page.clone())
+        }
+    }
+
+    /// A [`Card`], drawn with the pointer at `pointer`, and its page.
+    fn card(
+        cx: &mut TestAppContext,
+        pointer: Point<Pixels>,
+    ) -> (WindowHandle<Card>, Entity<CardPage>) {
+        let window = cx.add_window(move |_, cx| {
+            let tint = cx.new(|_| Tint(0xff0000));
+            let counter = cx.new(|_| Counter(0x000000));
+            Card {
+                page: cx.new(|_| CardPage {
+                    handle: ScrollHandle::new(),
+                    tint,
+                    tint_read_in_prepaint: false,
+                    painted: Rc::default(),
+                    counter,
+                    extra: None,
+                }),
+                renders: Rc::default(),
+            }
+        });
+        let any = window.into();
+        draw(cx, any);
+        with_window(cx, any, |window, cx| {
+            window.dispatch_event(
+                crate::PlatformInput::MouseMove(MouseMoveEvent {
+                    position: pointer,
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }),
+                cx,
+            );
+        });
+        draw(cx, any);
+        let page = window.update(cx, |card, _, _| card.page.clone()).unwrap();
+        (window, page)
+    }
+
+    /// Scrolls the page's container by `dy` as a scrollbar does, returning
+    /// what the container decided in the frame that followed.
+    fn scroll_page(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        page: &Entity<CardPage>,
+        dy: f32,
+    ) -> Option<Decision> {
+        frame_after(cx, window, |cx| {
+            page.update(cx, |page, cx| {
+                let offset = page.handle.offset();
+                page.handle.set_offset(point(offset.x, offset.y + px(dy)));
+                cx.notify();
+            });
+        });
+        decision(cx, window)
+    }
+
+    /// Scrolls with the wheel at `position` by `dy`, returning what the
+    /// container decided in the frame that followed.
+    fn wheel_at(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        position: Point<Pixels>,
+        dy: f32,
+    ) -> Option<Decision> {
+        frame_after(cx, window, |cx| {
+            with_window(cx, window, |window, cx| {
+                window.dispatch_event(
+                    crate::PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                        modifiers: Default::default(),
+                        touch_phase: TouchPhase::Moved,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+        });
+        decision(cx, window)
+    }
+
+    /// Promotes the card's container by scrolling it as a scrollbar does,
+    /// the pointer left where it is, and composites it once.
+    fn composite_card(cx: &mut TestAppContext, window: AnyWindowHandle, page: &Entity<CardPage>) {
+        assert_eq!(scroll_page(cx, window, page, -10.), Some(Decision::Bypass));
+        assert_eq!(scroll_page(cx, window, page, -10.), Some(Decision::Repaint));
+        assert_eq!(
+            scroll_page(cx, window, page, -10.),
+            Some(Decision::Composite)
+        );
+        assert!(!asks_for_a_frame(cx, window));
+    }
+
+    /// A row painted hovered by a canvas asking whether its hitbox is, in a
+    /// layer composited back to where it was painted, is no longer hovered
+    /// when the pointer moves onto the next row: no input rebuilds the layer
+    /// for that, as it shows its content where it was painted, and the page,
+    /// drawn around a view beside the container that changes, finds it out
+    /// from the hovers the layer was painted by.
+    #[crate::test]
+    fn a_row_hovered_in_a_layer_composited_back_to_where_it_was_painted_follows_the_pointer(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let over_row = point(px(20.), px(52.));
+        let (handle, page) = card(cx, over_row);
+        let window = handle.into();
+        assert_eq!(wheel_at(cx, window, over_row, -2.), Some(Decision::Bypass));
+        assert_eq!(wheel_at(cx, window, over_row, -2.), Some(Decision::Repaint));
+        assert_eq!(
+            wheel_at(cx, window, over_row, -2.),
+            Some(Decision::Composite)
+        );
+        assert_eq!(
+            wheel_at(cx, window, over_row, 2.),
+            Some(Decision::Composite)
+        );
+        assert!(!asks_for_a_frame(cx, window));
+
+        with_window(cx, window, |window, cx| {
+            window.dispatch_event(
+                crate::PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(20.), px(72.)),
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }),
+                cx,
+            );
+        });
+        let counter = page.update(cx, |page, _| page.counter.clone());
+        counter.update(cx, |counter, cx| {
+            counter.0 = 0x0000ff;
+            cx.notify();
+        });
+        draw_asked_frames(cx, window);
+        assert!(
+            layer_shows_current_hovers(cx, window),
+            "the row under the pointer is shown hovered, the other not"
+        );
+        assert!(
+            !asks_for_a_frame(cx, window),
+            "and no frame is asked for after"
+        );
+    }
+
+    /// A row a hitbox captured the pointer for is hovered wherever the
+    /// pointer is: captured while the page's layer is composited, outside
+    /// the container, the row is shown hovered once a view beside the
+    /// container changes.
+    #[crate::test]
+    fn a_row_that_captures_the_pointer_over_a_composited_layer_is_shown_hovered(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (handle, page) = card(cx, point(px(20.), px(10.)));
+        let window = handle.into();
+        composite_card(cx, window, &page);
+
+        let id = scroller_id(cx, window);
+        with_window(cx, window, |window, _| {
+            let record = window.fast_layers.layers[&id].record.as_ref();
+            let row = record.and_then(|record| record.hovers.first().map(|(hitbox, _)| *hitbox));
+            window.capture_pointer(row.expect("the rows were painted by their hover"));
+        });
+        let counter = page.update(cx, |page, _| page.counter.clone());
+        counter.update(cx, |counter, cx| {
+            counter.0 = 0x0000ff;
+            cx.notify();
+        });
+        draw_asked_frames(cx, window);
+        assert!(
+            layer_shows_current_hovers(cx, window),
+            "the row is shown hovered"
+        );
+        assert!(
+            !asks_for_a_frame(cx, window),
+            "and no frame is asked for after"
+        );
+    }
+
+    /// A model the content of a layer reads, changed in the update that
+    /// changes a view beside the container, is drawn: the view holding the
+    /// container is built again, not drawn from last frame around the view
+    /// beside it with the layer's content as it was. `composited` sets
+    /// whether the last frame before composited the layer or painted it,
+    /// `in_prepaint` whether the content reads the model as it is
+    /// prepainted rather than painted.
+    fn a_model_the_content_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+        composited: bool,
+        in_prepaint: bool,
+    ) {
+        let (handle, page) = card(cx, point(px(300.), px(300.)));
+        let window = handle.into();
+        page.update(cx, |page, _| page.tint_read_in_prepaint = in_prepaint);
+        assert_eq!(scroll_page(cx, window, &page, -10.), Some(Decision::Bypass));
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Repaint)
+        );
+        if composited {
+            assert_eq!(
+                scroll_page(cx, window, &page, -10.),
+                Some(Decision::Composite)
+            );
+        }
+        assert!(!asks_for_a_frame(cx, window));
+
+        let (tint, counter, painted) = page.update(cx, |page, _| {
+            (
+                page.tint.clone(),
+                page.counter.clone(),
+                page.painted.clone(),
+            )
+        });
+        assert_eq!(painted.get(), 0xff0000);
+        cx.update(|cx| {
+            counter.update(cx, |counter, cx| {
+                counter.0 = 0x0000ff;
+                cx.notify();
+            });
+            tint.update(cx, |tint, cx| {
+                tint.0 = 0x00ff00;
+                cx.notify();
+            });
+        });
+        draw_asked_frames(cx, window);
+        assert_eq!(
+            painted.get(),
+            0x00ff00,
+            "the content is painted with the new tint"
+        );
+        assert!(
+            !asks_for_a_frame(cx, window),
+            "and no frame is asked for after"
+        );
+    }
+
+    #[crate::test]
+    fn a_model_composited_content_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_model_the_content_reads_is_drawn_when_a_view_beside_changes(cx, true, false);
+    }
+
+    #[crate::test]
+    fn a_model_repainted_content_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_model_the_content_reads_is_drawn_when_a_view_beside_changes(cx, false, false);
+    }
+
+    #[crate::test]
+    fn a_model_composited_content_prepaint_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_model_the_content_reads_is_drawn_when_a_view_beside_changes(cx, true, true);
+    }
+
+    #[crate::test]
+    fn a_model_repainted_content_prepaint_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_model_the_content_reads_is_drawn_when_a_view_beside_changes(cx, false, true);
+    }
+
+    /// A [`Card`] whose page draws `extra` in the content of its
+    /// container, after the strip, drawn once with the pointer outside.
+    fn card_with(
+        cx: &mut TestAppContext,
+        extra: impl Fn() -> AnyElement + 'static,
+    ) -> (AnyWindowHandle, Entity<CardPage>) {
+        let (handle, page) = card(cx, point(px(300.), px(300.)));
+        let window = handle.into();
+        frame_after(cx, window, |cx| {
+            page.update(cx, |page, cx| {
+                page.extra = Some(Rc::new(extra));
+                cx.notify();
+            })
+        });
+        (window, page)
+    }
+
+    /// Changes `change` and the [`Counter`] beside the page's container in
+    /// one update, and draws the frames that follow.
+    fn change_beside(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        page: &Entity<CardPage>,
+        change: impl FnOnce(&mut App),
+    ) {
+        let counter = page.update(cx, |page, _| page.counter.clone());
+        cx.update(|cx| {
+            counter.update(cx, |counter, cx| {
+                counter.0 = 0x0000ff;
+                cx.notify();
+            });
+            change(cx);
+        });
+        draw_asked_frames(cx, window);
+    }
+
+    /// The scroll offset another container is scrolled to, read by the
+    /// content of a layer as it is painted, changed in the update that
+    /// changes a view beside the container, is drawn. `composited` sets
+    /// whether the last frame before composited the layer or painted it.
+    fn an_offset_the_content_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+        composited: bool,
+    ) {
+        let other = ScrollHandle::new();
+        let seen: Rc<Cell<f32>> = Rc::new(Cell::new(-1.));
+        let (window, page) = card_with(cx, {
+            let (other, seen) = (other.clone(), seen.clone());
+            move || {
+                let (other, seen) = (other.clone(), seen.clone());
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, _, _| seen.set(f32::from(other.offset().y)),
+                )
+                .w(px(200.))
+                .h(px(ROW_HEIGHT))
+                .into_any_element()
+            }
+        });
+        assert_eq!(scroll_page(cx, window, &page, -10.), Some(Decision::Bypass));
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Repaint)
+        );
+        if composited {
+            assert_eq!(
+                scroll_page(cx, window, &page, -10.),
+                Some(Decision::Composite)
+            );
+        }
+        assert!(!asks_for_a_frame(cx, window));
+        assert_eq!(seen.get(), 0.);
+
+        change_beside(cx, window, &page, |_| {
+            other.set_offset(point(px(0.), px(-30.)));
+        });
+        assert_eq!(
+            seen.get(),
+            -30.,
+            "the content is painted with the new offset"
+        );
+        assert!(
+            !asks_for_a_frame(cx, window),
+            "and no frame is asked for after"
+        );
+    }
+
+    #[crate::test]
+    fn an_offset_composited_content_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        an_offset_the_content_reads_is_drawn_when_a_view_beside_changes(cx, true);
+    }
+
+    #[crate::test]
+    fn an_offset_repainted_content_reads_is_drawn_when_a_view_beside_changes(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        an_offset_the_content_reads_is_drawn_when_a_view_beside_changes(cx, false);
+    }
+
+    /// A view drawn cached in the content of a layer, holding a scroll
+    /// container of its own, which paints where its content is.
+    struct Inner {
+        handle: ScrollHandle,
+        seen: Rc<Cell<f32>>,
+    }
+
+    impl Render for Inner {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let seen = self.seen.clone();
+            div()
+                .id("inner")
+                .overflow_y_scroll()
+                .track_scroll(&self.handle)
+                .w(px(200.))
+                .h(px(ROW_HEIGHT))
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, _, _| seen.set(f32::from(bounds.origin.y)),
+                    )
+                    .w(px(200.))
+                    .h(px(5. * ROW_HEIGHT)),
+                )
+        }
+    }
+
+    /// A cached view in the content of a layer, scrolled in the update that
+    /// changes a view beside the container, is drawn scrolled.
+    /// `composited` as above.
+    fn a_container_in_a_cached_view_in_the_content_scrolled_with_a_view_beside_is_drawn(
+        cx: &mut TestAppContext,
+        composited: bool,
+    ) {
+        let handle = ScrollHandle::new();
+        let seen: Rc<Cell<f32>> = Rc::new(Cell::new(0.));
+        let inner = cx.new(|_| Inner {
+            handle: handle.clone(),
+            seen: seen.clone(),
+        });
+        let (window, page) = card_with(cx, move || {
+            inner
+                .clone()
+                .cached(
+                    crate::StyleRefinement::default()
+                        .w(px(200.))
+                        .h(px(ROW_HEIGHT)),
+                )
+                .into_any_element()
+        });
+        assert_eq!(scroll_page(cx, window, &page, -10.), Some(Decision::Bypass));
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Repaint)
+        );
+        if composited {
+            assert_eq!(
+                scroll_page(cx, window, &page, -10.),
+                Some(Decision::Composite)
+            );
+        }
+        assert!(!asks_for_a_frame(cx, window));
+
+        change_beside(cx, window, &page, |_| {
+            handle.set_offset(point(px(0.), px(-15.)));
+        });
+        // Below the header and the strip, where the page's container and
+        // the inner one scrolled it.
+        let scrolled = page.update(cx, |page, _| f32::from(page.handle.offset().y));
+        assert_eq!(
+            seen.get(),
+            2. * ROW_HEIGHT + scrolled - 15.,
+            "the inner content is painted scrolled"
+        );
+        assert!(
+            !asks_for_a_frame(cx, window),
+            "and no frame is asked for after"
+        );
+    }
+
+    #[crate::test]
+    fn a_container_in_a_cached_view_in_composited_content_scrolled_with_a_view_beside_is_drawn(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_container_in_a_cached_view_in_the_content_scrolled_with_a_view_beside_is_drawn(cx, true);
+    }
+
+    #[crate::test]
+    fn a_container_in_a_cached_view_in_repainted_content_scrolled_with_a_view_beside_is_drawn(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_container_in_a_cached_view_in_the_content_scrolled_with_a_view_beside_is_drawn(cx, false);
+    }
+
+    /// A view drawn, not cached, in the content of a layer, which paints
+    /// the colour it renders with: its own, or `tint`'s if it has one, or
+    /// `source`'s, something it renders from that no entity holds.
+    struct Shown {
+        color: u32,
+        tint: Option<Entity<Tint>>,
+        source: Rc<Cell<u32>>,
+        painted: Rc<Cell<u32>>,
+    }
+
+    impl Render for Shown {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let color = match &self.tint {
+                Some(tint) => tint.read(cx).0,
+                None if self.source.get() != 0 => self.source.get(),
+                None => self.color,
+            };
+            let painted = self.painted.clone();
+            canvas(|_, _, _| {}, move |_, _, _, _| painted.set(color))
+                .w(px(200.))
+                .h(px(ROW_HEIGHT))
+        }
+    }
+
+    /// How a [`Shown`] in the content is changed with the view beside.
+    #[derive(Clone, Copy)]
+    enum ShownChange {
+        /// Its own colour, updated and notified.
+        Own,
+        /// The colour of the model it reads as it renders.
+        Model,
+        /// What it renders from, which no entity holds, and a notification.
+        NotifiedOnly,
+    }
+
+    /// A [`Shown`] in the content of a layer, drawn again in a frame that
+    /// repaints the layer and then in one that composites it, is drawn as
+    /// `change` changes it in the update that changes a view beside the
+    /// container.
+    fn a_view_in_the_content_is_drawn_when_changed_with_a_view_beside(
+        cx: &mut TestAppContext,
+        change: ShownChange,
+    ) {
+        let tint = cx.new(|_| Tint(0xff0000));
+        let painted: Rc<Cell<u32>> = Rc::default();
+        let source: Rc<Cell<u32>> = Rc::default();
+        let shown = cx.new(|_| Shown {
+            color: 0xff0000,
+            tint: matches!(change, ShownChange::Model).then(|| tint.clone()),
+            source: source.clone(),
+            painted: painted.clone(),
+        });
+        let (window, page) = card_with(cx, {
+            let shown = shown.clone();
+            move || {
+                div()
+                    .w(px(200.))
+                    .h(px(ROW_HEIGHT))
+                    .child(shown.clone())
+                    .into_any_element()
+            }
+        });
+        assert_eq!(scroll_page(cx, window, &page, -10.), Some(Decision::Bypass));
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Repaint)
+        );
+        // Drawn again while the layer repaints, laid out outside its
+        // recording.
+        frame_after(cx, window, |cx| {
+            shown.update(cx, |shown, cx| {
+                shown.color = 0xfe0000;
+                cx.notify();
+            })
+        });
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Composite)
+        );
+        assert!(!asks_for_a_frame(cx, window));
+
+        change_beside(cx, window, &page, |cx| match change {
+            ShownChange::Own => shown.update(cx, |shown, cx| {
+                shown.color = 0x00ff00;
+                cx.notify();
+            }),
+            ShownChange::Model => tint.update(cx, |tint, cx| {
+                tint.0 = 0x00ff00;
+                cx.notify();
+            }),
+            ShownChange::NotifiedOnly => {
+                source.set(0x00ff00);
+                cx.notify(shown.entity_id());
+            }
+        });
+        assert_eq!(painted.get(), 0x00ff00, "the view is drawn as it changed");
+        assert!(
+            !asks_for_a_frame(cx, window),
+            "and no frame is asked for after"
+        );
+    }
+
+    /// A view drawn in the content of a layer, notified alone, builds the
+    /// view holding the container again, as it keeps no record of its own,
+    /// but the views around that view are drawn from last frame around it.
+    #[crate::test]
+    fn a_view_in_a_layer_notified_alone_builds_no_view_around_the_one_holding_it(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let painted: Rc<Cell<u32>> = Rc::default();
+        let shown = cx.new(|_| Shown {
+            color: 0xff0000,
+            tint: None,
+            source: Rc::default(),
+            painted: painted.clone(),
+        });
+        let (window, page) = card_with(cx, {
+            let shown = shown.clone();
+            move || {
+                div()
+                    .w(px(200.))
+                    .h(px(ROW_HEIGHT))
+                    .child(shown.clone())
+                    .into_any_element()
+            }
+        });
+        assert_eq!(scroll_page(cx, window, &page, -10.), Some(Decision::Bypass));
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Repaint)
+        );
+        assert_eq!(
+            scroll_page(cx, window, &page, -10.),
+            Some(Decision::Composite)
+        );
+        let renders = with_window(cx, window, |window, cx| {
+            window
+                .root
+                .clone()
+                .and_then(|root| root.downcast::<Card>().ok())
+                .map(|card| card.read(cx).renders.clone())
+        })
+        .expect("the card");
+        let before = renders.get();
+
+        frame_after(cx, window, |cx| {
+            shown.update(cx, |shown, cx| {
+                shown.color = 0x00ff00;
+                cx.notify();
+            })
+        });
+        assert_eq!(painted.get(), 0x00ff00, "the view is drawn");
+        assert_eq!(renders.get(), before, "the card is drawn around the page");
+    }
+
+    #[crate::test]
+    fn a_view_in_composited_content_updated_with_a_view_beside_is_drawn(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_view_in_the_content_is_drawn_when_changed_with_a_view_beside(cx, ShownChange::Own);
+    }
+
+    #[crate::test]
+    fn a_model_a_view_in_composited_content_renders_from_is_drawn_with_a_view_beside(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_view_in_the_content_is_drawn_when_changed_with_a_view_beside(cx, ShownChange::Model);
+    }
+
+    #[crate::test]
+    fn a_view_in_composited_content_notified_with_a_view_beside_is_drawn(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        a_view_in_the_content_is_drawn_when_changed_with_a_view_beside(
+            cx,
+            ShownChange::NotifiedOnly,
+        );
     }
 
     /// A view around the page that sets the text colour the page inherits.

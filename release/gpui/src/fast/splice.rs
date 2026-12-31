@@ -371,7 +371,7 @@ impl Window {
             }
             index += nested.nested + 1;
         }
-        if gaps.is_empty() {
+        if gaps.is_empty() || dirty_without_record(self, entity, &gaps) {
             return None;
         }
 
@@ -546,7 +546,7 @@ impl Window {
             }
             index += nested.nested + 1;
         }
-        if gaps.is_empty() {
+        if gaps.is_empty() || dirty_without_record(self, entity, &gaps) {
             return None;
         }
         // As in `splice_layout`: deferred draws outside the gaps could replay
@@ -568,6 +568,10 @@ impl Window {
             .into_iter()
             .map(|gap| self.cached_gap(gap, cx))
             .collect::<Option<Vec<_>>>()?;
+        // As in `splice_layout`: what the view read is read again, or the
+        // window stops tracking what it and the views copied in it read, and
+        // their notifications no longer reach it.
+        cx.replay_dependencies(&self.rendered_frame.retained.records[previous].dependencies);
         Some(Splice {
             previous,
             entity_updates,
@@ -1067,12 +1071,18 @@ impl Window {
         let start = self.paint_index();
         let mut segments: Vec<(PaintIndex, PaintIndex)> = Vec::with_capacity(gaps.len() + 1);
         let mut cursor = paint_range.start.clone();
+        // The gaps whose painting read what their prepaint did not, which
+        // `splice_prepaint` took in.
+        let mut read_in_paint = SmallVec::<[usize; 4]>::new();
         for gap in gaps.iter_mut() {
             let gap_record = &self.rendered_frame.retained.records[gap.record];
             let gap_range = gap_record.paint_range.clone();
             let context = gap_record.context.clone();
             let rebuild = gap_record.rebuild.clone().unwrap();
             let gap_id = gap_record.id.clone();
+            let gap_index = self.next_frame.retained.by_id.get(&gap_id).copied();
+            let prepainted =
+                gap_index.map(|index| self.next_frame.retained.records[index].dependencies.clone());
 
             segments.push((cursor.clone(), self.paint_index()));
             self.reuse_paint(cursor.clone()..gap_range.start.clone());
@@ -1098,11 +1108,33 @@ impl Window {
                 self.element_id_stack.pop();
             }
             self.leave_gap(inherited);
+            if let (Some(gap_index), Some(prepainted)) = (gap_index, prepainted)
+                && !self.next_frame.retained.records[gap_index]
+                    .dependencies
+                    .is_unchanged_from(&prepainted)
+            {
+                read_in_paint.push(gap_index);
+            }
             cursor = gap_range.end;
         }
         segments.push((cursor.clone(), self.paint_index()));
         self.reuse_paint(cursor..paint_range.end);
         let end = self.paint_index();
+
+        // What the gaps read as they were painted is this view's too, as it
+        // would be had the view been painted: `splice_prepaint` took in only
+        // what they read up to their prepaint.
+        if !read_in_paint.is_empty() {
+            let target = &self.next_frame.retained;
+            let mut dependencies = target.records[*index].dependencies.clone();
+            for gap_index in read_in_paint {
+                dependencies = dependencies.union(&target.records[gap_index].dependencies);
+            }
+            if !dependencies.shares_entities_with(&target.records[*index].dependencies) {
+                dependencies = dependencies.without_released_entities(cx);
+            }
+            self.next_frame.retained.records[*index].dependencies = dependencies;
+        }
 
         // The records copied along with it land where their stretch did.
         let mut copied_hovers: Vec<(HitboxId, bool)> = Vec::new();
@@ -1250,6 +1282,28 @@ fn copy_record(
         layout: record.layout.clone(),
         rebuild: record.rebuild.clone(),
     }
+}
+
+/// Whether a view drawn inside the view `entity` is dirty where no gap,
+/// one of the records `gaps` of last frame, holds it, as a view drawn in a
+/// layer's content or deferred from the view is: it is built again only
+/// with the view, never in a gap the view is drawn from last frame around.
+/// Each dirty view is followed up its view path: a gap met before `entity`
+/// builds it again (or refuses its own splice, by the same test).
+fn dirty_without_record(window: &Window, entity: EntityId, gaps: &[usize]) -> bool {
+    let records = &window.rendered_frame.retained.records;
+    let gaps: SmallVec<[EntityId; 4]> = gaps
+        .iter()
+        .filter_map(|&gap| view_entity(&records[gap].id))
+        .collect();
+    let tree = &window.rendered_frame.dispatch_tree;
+    window.dirty_views.iter().any(|view| {
+        *view != entity
+            && tree
+                .view_path_reversed(*view)
+                .find(|around| *around == entity || gaps.contains(around))
+                == Some(entity)
+    })
 }
 
 /// The entity of the view whose element has the id `id`.
