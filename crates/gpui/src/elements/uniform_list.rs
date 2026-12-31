@@ -280,7 +280,10 @@ impl Element for UniformList {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let max_items = self.item_count;
-        let item_size = self.measure_item(None, window, cx);
+        let item_size =
+            crate::fast::layers::lists::measure_for_layout(window, cx, global_id, |window, cx| {
+                self.measure_item(None, window, cx)
+            });
         let layout_id = self.interactivity.request_layout(
             global_id,
             inspector_id,

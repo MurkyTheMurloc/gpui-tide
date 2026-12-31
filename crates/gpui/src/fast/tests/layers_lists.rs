@@ -5577,6 +5577,8 @@ mod beside {
         /// The list's scroll state, as an element tracking the list's
         /// scroll handle does.
         ScrollState,
+        /// [`Written`], which the row also writes as it renders.
+        WritesWritten,
     }
 
     /// A page that writes [`Written`] on every render, with a uniform list
@@ -5614,6 +5616,10 @@ mod beside {
                                 }
                                 MeasuredReads::ScrollState => {
                                     row.id("measured").track_scroll(&scroll).into_any_element()
+                                }
+                                MeasuredReads::WritesWritten => {
+                                    written.update(cx, |written, _| written.0 += 1);
+                                    row.into_any_element()
                                 }
                             }
                         })
@@ -5695,6 +5701,23 @@ mod beside {
         handle.scroll_to_item(9, crate::ScrollStrategy::Top);
         draw(cx, window);
         assert_eq!(decision(cx, window), Some(Decision::Composite));
+        assert_eq!(
+            measured.get(),
+            1,
+            "only laying the list out renders the measured row"
+        );
+    }
+
+    #[crate::test]
+    fn a_measured_row_writing_what_it_reads_is_kept_on_a_scroll(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (window, page) = open_writing(cx, MeasuredReads::WritesWritten);
+        let measured = page.update(cx, |page, _| page.measured.clone());
+
+        measured.set(0);
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Composite));
         assert_eq!(
             measured.get(),
             1,

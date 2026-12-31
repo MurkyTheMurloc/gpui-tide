@@ -106,6 +106,9 @@ pub(crate) struct LayerRows {
     rows: BTreeMap<usize, Row>,
     /// A uniform list's measured item, as last measured.
     measured: Option<Measured>,
+    /// The writes the measured item made as the list's last layout measured
+    /// it (see [`measure_for_layout`]).
+    layout_writes: Range<u64>,
     /// The layer's translation in the last frame that drew its rows.
     last_translation: Option<Point<ScaledPixels>>,
     /// The rows the list showed in the last frame that drew it, and that
@@ -815,6 +818,31 @@ pub(crate) fn lay_out_measured<R>(
     laid_out
 }
 
+/// Measures a uniform list's measured item with `measure` for the layout
+/// of the list `id`, remembering the writes the item made: its own, made
+/// on every layout of the list, not a change of what it read (see
+/// [`kept_item_size`]).
+pub(crate) fn measure_for_layout(
+    window: &mut Window,
+    cx: &mut App,
+    id: Option<&GlobalElementId>,
+    measure: impl FnOnce(&mut Window, &mut App) -> Size<Pixels>,
+) -> Size<Pixels> {
+    if !LIST_LAYERS || !COMPILED {
+        return measure(window, cx);
+    }
+    let Some(id) = id.filter(|id| window.fast_layers.layers.contains_key(*id)) else {
+        return measure(window, cx);
+    };
+    let start = crate::fast::dependencies::write_generation_now();
+    let size = measure(window, cx);
+    let end = crate::fast::dependencies::write_generation_now();
+    if let Some(layer) = window.fast_layers.layers.get_mut(id) {
+        layer.rows.layout_writes = start..end;
+    }
+    size
+}
+
 /// The size of a uniform list's measured item: `measure`d, unless the
 /// frame only scrolls the list's layer, whose content, the measured item
 /// included, is then as it was (spec §8).
@@ -856,7 +884,8 @@ pub(crate) fn measure_item(
 }
 
 /// The measured item's size as the layer of the list `id` keeps it, if the
-/// frame only scrolls the layer and nothing the item read changed.
+/// frame only scrolls the layer and nothing the item read changed: aside
+/// from what the item wrote as the list's layout measured it this frame.
 fn kept_item_size(window: &Window, cx: &App, id: &GlobalElementId) -> Option<Size<Pixels>> {
     if paint::inside_layer(window) || !list_layers_active(window, cx) {
         return None;
@@ -871,7 +900,10 @@ fn kept_item_size(window: &Window, cx: &App, id: &GlobalElementId) -> Option<Siz
             window,
             cx,
             &measured.dependencies,
-            owner_render_writes(window),
+            &owner_render_writes(window)
+                .into_iter()
+                .chain(Some(&layer.rows.layout_writes))
+                .collect::<SmallVec<[_; 2]>>(),
             window.fast_layers.scrolls.source(id).as_ref(),
         )
     {
@@ -1154,8 +1186,13 @@ fn changed_rows(window: &Window, cx: &App, id: &GlobalElementId) -> BTreeSet<usi
         .rows
         .iter()
         .filter(|(_, row)| {
-            read_changed(window, cx, &row.dependencies, owner_writes, source.as_ref())
-                || invalidate::views_notified(window, &row.views)
+            read_changed(
+                window,
+                cx,
+                &row.dependencies,
+                owner_writes.as_slice(),
+                source.as_ref(),
+            ) || invalidate::views_notified(window, &row.views)
         })
         .map(|(ix, _)| *ix)
         .collect()
@@ -1171,19 +1208,22 @@ fn owner_render_writes(window: &Window) -> Option<&Range<u64>> {
 }
 
 /// Whether what a list's row or measured item read, `dependencies`,
-/// changed: aside from `owner_writes`, what the view holding the list wrote
-/// as it rendered, and from the list's own scroll state at `source`.
+/// changed: aside from `own_writes`, such as what the view holding the list
+/// wrote as it rendered, and from the list's own scroll state at `source`.
 fn read_changed(
     window: &Window,
     cx: &App,
     dependencies: &RenderDependencies,
-    owner_writes: Option<&Range<u64>>,
+    own_writes: &[&Range<u64>],
     source: Option<&ScrollSource>,
 ) -> bool {
     let masked;
-    let dependencies = match owner_writes {
-        Some(writes) => {
-            masked = dependencies.with_own_writes(writes.start, writes.end);
+    let dependencies = match own_writes.split_first() {
+        Some((first, rest)) => {
+            masked = rest.iter().fold(
+                dependencies.with_own_writes(first.start, first.end),
+                |masked, writes| masked.with_own_writes(writes.start, writes.end),
+            );
             &masked
         }
         None => dependencies,
