@@ -51,7 +51,8 @@ use crate::{
     fast::{
         dependencies::{DependencyRecording, RenderDependencies, StateVersion},
         layers::{
-            COMPILED, active, input, invalidate,
+            COMPILED, active, input,
+            invalidate::{self, ScrollSource},
             paint::{self, Painting},
             policy::{self, Decision},
             record::LayerRecord,
@@ -866,7 +867,13 @@ fn kept_item_size(window: &Window, cx: &App, id: &GlobalElementId) -> Option<Siz
     if !layer.rows.list
         || measured.rem_size != window.rem_size()
         || measured.text_style != window.text_style()
-        || invalidate::changed(window, cx, &measured.dependencies, None)
+        || read_changed(
+            window,
+            cx,
+            &measured.dependencies,
+            owner_render_writes(window),
+            window.fast_layers.scrolls.source(id).as_ref(),
+        )
     {
         return None;
     }
@@ -1141,27 +1148,47 @@ fn changed_rows(window: &Window, cx: &App, id: &GlobalElementId) -> BTreeSet<usi
         return BTreeSet::new();
     };
     let source = window.fast_layers.scrolls.source(id);
-    let owner_writes = invalidate::owner_view(window)
-        .and_then(|owner| window.retained_state.render_writes.get(&owner))
-        .filter(|writes| !writes.is_empty());
+    let owner_writes = owner_render_writes(window);
     layer
         .rows
         .rows
         .iter()
         .filter(|(_, row)| {
-            let masked;
-            let dependencies = match owner_writes {
-                Some(writes) => {
-                    masked = row.dependencies.with_own_writes(writes.start, writes.end);
-                    &masked
-                }
-                None => &row.dependencies,
-            };
-            invalidate::changed(window, cx, dependencies, source.as_ref())
+            read_changed(window, cx, &row.dependencies, owner_writes, source.as_ref())
                 || invalidate::views_notified(window, &row.views)
         })
         .map(|(ix, _)| *ix)
         .collect()
+}
+
+/// What the `render` of the view holding the list being drawn wrote this
+/// frame, if it wrote anything: not a change of what the list's rows or its
+/// measured item read (see [`changed_rows`]).
+fn owner_render_writes(window: &Window) -> Option<&Range<u64>> {
+    invalidate::owner_view(window)
+        .and_then(|owner| window.retained_state.render_writes.get(&owner))
+        .filter(|writes| !writes.is_empty())
+}
+
+/// Whether what a list's row or measured item read, `dependencies`,
+/// changed: aside from `owner_writes`, what the view holding the list wrote
+/// as it rendered, and from the list's own scroll state at `source`.
+fn read_changed(
+    window: &Window,
+    cx: &App,
+    dependencies: &RenderDependencies,
+    owner_writes: Option<&Range<u64>>,
+    source: Option<&ScrollSource>,
+) -> bool {
+    let masked;
+    let dependencies = match owner_writes {
+        Some(writes) => {
+            masked = dependencies.with_own_writes(writes.start, writes.end);
+            &masked
+        }
+        None => dependencies,
+    };
+    invalidate::changed(window, cx, dependencies, source)
 }
 
 /// Whether the view `view` is drawn in a row the layer of the list `id`

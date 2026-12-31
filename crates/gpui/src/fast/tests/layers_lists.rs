@@ -5564,4 +5564,141 @@ mod beside {
         }
         a_measured_row_view_is_drawn_when_a_view_beside_changes(cx, true);
     }
+
+    /// A model a page writes on every render, as a sidebar writes the items
+    /// its rows show into a model they read.
+    struct Written(u32);
+
+    /// What the row a [`WritingPage`] measures reads.
+    #[derive(Clone, Copy)]
+    enum MeasuredReads {
+        /// [`Written`], the model the page writes on every render.
+        Written,
+        /// The list's scroll state, as an element tracking the list's
+        /// scroll handle does.
+        ScrollState,
+    }
+
+    /// A page that writes [`Written`] on every render, with a uniform list
+    /// that takes its row height from its last row, which reads `reads`.
+    /// `measured` counts the renders of that row.
+    struct WritingPage {
+        written: Entity<Written>,
+        handle: crate::UniformListScrollHandle,
+        reads: MeasuredReads,
+        measured: Rc<Cell<usize>>,
+    }
+
+    impl Render for WritingPage {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            use crate::StatefulInteractiveElement as _;
+            self.written.update(cx, |written, _| written.0 += 1);
+            let (written, measured, reads) =
+                (self.written.clone(), self.measured.clone(), self.reads);
+            let scroll = self.handle.0.borrow().base_handle.clone();
+            crate::uniform_list(
+                "list",
+                40,
+                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|ix| {
+                            let row = div().w(px(VIEWPORT_WIDTH)).h(px(ROW_HEIGHT));
+                            if ix != 39 {
+                                return row.into_any_element();
+                            }
+                            measured.set(measured.get() + 1);
+                            match reads {
+                                MeasuredReads::Written => {
+                                    let _ = written.read(cx).0;
+                                    row.into_any_element()
+                                }
+                                MeasuredReads::ScrollState => {
+                                    row.id("measured").track_scroll(&scroll).into_any_element()
+                                }
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.handle)
+            .with_width_from_item(Some(39))
+            .w(px(VIEWPORT_WIDTH))
+            .h(px(VIEWPORT_HEIGHT))
+        }
+    }
+
+    /// A window holding a [`WritingPage`].
+    struct WritingRoot {
+        page: Entity<WritingPage>,
+    }
+
+    impl Render for WritingRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.page.clone())
+        }
+    }
+
+    /// Opens a [`WritingPage`] whose measured row reads `reads`, and
+    /// composites its list.
+    fn open_writing(
+        cx: &mut TestAppContext,
+        reads: MeasuredReads,
+    ) -> (AnyWindowHandle, Entity<WritingPage>) {
+        let window = cx.add_window(|_, cx| WritingRoot {
+            page: cx.new(|cx| WritingPage {
+                written: cx.new(|_| Written(0)),
+                handle: crate::UniformListScrollHandle::new(),
+                reads,
+                measured: Rc::default(),
+            }),
+        });
+        let page = window.update(cx, |root, _, _| root.page.clone()).unwrap();
+        let window: AnyWindowHandle = window.into();
+        draw(cx, window);
+        draw(cx, window);
+        move_pointer(cx, window, 20., 300.);
+        composite(cx, window);
+        (window, page)
+    }
+
+    /// A frame that only scrolls the list lays it out, which renders the
+    /// measured row, and keeps the size the layer measured the row at.
+    #[crate::test]
+    fn a_measured_row_reading_a_model_the_page_writes_is_kept_on_a_scroll(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (window, page) = open_writing(cx, MeasuredReads::Written);
+        let measured = page.update(cx, |page, _| page.measured.clone());
+
+        measured.set(0);
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Composite));
+        assert_eq!(
+            measured.get(),
+            1,
+            "only laying the list out renders the measured row"
+        );
+    }
+
+    #[crate::test]
+    fn a_measured_row_reading_the_lists_scroll_state_is_kept_on_a_scroll_to_an_item(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (window, page) = open_writing(cx, MeasuredReads::ScrollState);
+        let (measured, handle) =
+            page.update(cx, |page, _| (page.measured.clone(), page.handle.clone()));
+
+        measured.set(0);
+        handle.scroll_to_item(9, crate::ScrollStrategy::Top);
+        draw(cx, window);
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+        assert_eq!(
+            measured.get(),
+            1,
+            "only laying the list out renders the measured row"
+        );
+    }
 }
