@@ -5567,13 +5567,35 @@ mod beside {
     }
 
     /// A model a page writes on every render, as a sidebar writes the items
-    /// its rows show into a model they read.
-    struct Written(u32);
+    /// its rows show into a model they read: `count`, beside the `height` of
+    /// the row its list measures.
+    struct Written {
+        count: u32,
+        height: f32,
+    }
+
+    /// A view drawn before a [`WritingPage`] that, once it `grow`s, writes
+    /// the measured row's height into [`Written`] as it draws, as a
+    /// component writes its props into the state of another.
+    struct Writer {
+        written: Entity<Written>,
+        grow: bool,
+    }
+
+    impl Render for Writer {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if self.grow {
+                self.written.update(cx, |written, _| written.height = 40.);
+            }
+            div()
+        }
+    }
 
     /// What the row a [`WritingPage`] measures reads.
     #[derive(Clone, Copy)]
     enum MeasuredReads {
-        /// [`Written`], the model the page writes on every render.
+        /// [`Written`], the model the page writes on every render, for its
+        /// height.
         Written,
         /// The list's scroll state, as an element tracking the list's
         /// scroll handle does.
@@ -5584,20 +5606,28 @@ mod beside {
 
     /// A page that writes [`Written`] on every render, with a uniform list
     /// that takes its row height from its last row, which reads `reads`.
-    /// `measured` counts the renders of that row.
+    /// `measured` counts the renders of that row, `height` is the height
+    /// the other rows are painted with. The window draws the [`Writer`]
+    /// before the page.
     struct WritingPage {
         written: Entity<Written>,
+        writer: Entity<Writer>,
         handle: crate::UniformListScrollHandle,
         reads: MeasuredReads,
         measured: Rc<Cell<usize>>,
+        height: Rc<Cell<f32>>,
     }
 
     impl Render for WritingPage {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             use crate::StatefulInteractiveElement as _;
-            self.written.update(cx, |written, _| written.0 += 1);
-            let (written, measured, reads) =
-                (self.written.clone(), self.measured.clone(), self.reads);
+            self.written.update(cx, |written, _| written.count += 1);
+            let (written, measured, height, reads) = (
+                self.written.clone(),
+                self.measured.clone(),
+                self.height.clone(),
+                self.reads,
+            );
             let scroll = self.handle.0.borrow().base_handle.clone();
             crate::uniform_list(
                 "list",
@@ -5605,21 +5635,30 @@ mod beside {
                 cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
                     range
                         .map(|ix| {
-                            let row = div().w(px(VIEWPORT_WIDTH)).h(px(ROW_HEIGHT));
                             if ix != 39 {
-                                return row.into_any_element();
+                                let height = height.clone();
+                                return canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, _, _| {
+                                        height.set(f32::from(bounds.size.height));
+                                    },
+                                )
+                                .w(px(VIEWPORT_WIDTH))
+                                .h_full()
+                                .into_any_element();
                             }
                             measured.set(measured.get() + 1);
+                            let row = div().w(px(VIEWPORT_WIDTH)).h(px(ROW_HEIGHT));
                             match reads {
-                                MeasuredReads::Written => {
-                                    let _ = written.read(cx).0;
-                                    row.into_any_element()
-                                }
+                                MeasuredReads::Written => div()
+                                    .w(px(VIEWPORT_WIDTH))
+                                    .h(px(written.read(cx).height))
+                                    .into_any_element(),
                                 MeasuredReads::ScrollState => {
                                     row.id("measured").track_scroll(&scroll).into_any_element()
                                 }
                                 MeasuredReads::WritesWritten => {
-                                    written.update(cx, |written, _| written.0 += 1);
+                                    written.update(cx, |written, _| written.count += 1);
                                     row.into_any_element()
                                 }
                             }
@@ -5634,14 +5673,18 @@ mod beside {
         }
     }
 
-    /// A window holding a [`WritingPage`].
+    /// A window holding a [`Writer`] and, after it, a [`WritingPage`].
     struct WritingRoot {
+        writer: Entity<Writer>,
         page: Entity<WritingPage>,
     }
 
     impl Render for WritingRoot {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().child(self.page.clone())
+            div()
+                .size_full()
+                .child(self.writer.clone())
+                .child(self.page.clone())
         }
     }
 
@@ -5651,13 +5694,26 @@ mod beside {
         cx: &mut TestAppContext,
         reads: MeasuredReads,
     ) -> (AnyWindowHandle, Entity<WritingPage>) {
-        let window = cx.add_window(|_, cx| WritingRoot {
-            page: cx.new(|cx| WritingPage {
-                written: cx.new(|_| Written(0)),
-                handle: crate::UniformListScrollHandle::new(),
-                reads,
-                measured: Rc::default(),
-            }),
+        let window = cx.add_window(|_, cx| {
+            let written = cx.new(|_| Written {
+                count: 0,
+                height: ROW_HEIGHT,
+            });
+            let writer = cx.new(|_| Writer {
+                written: written.clone(),
+                grow: false,
+            });
+            WritingRoot {
+                writer: writer.clone(),
+                page: cx.new(|_| WritingPage {
+                    written,
+                    writer,
+                    handle: crate::UniformListScrollHandle::new(),
+                    reads,
+                    measured: Rc::default(),
+                    height: Rc::default(),
+                }),
+            }
         });
         let page = window.update(cx, |root, _, _| root.page.clone()).unwrap();
         let window: AnyWindowHandle = window.into();
@@ -5724,5 +5780,32 @@ mod beside {
             1,
             "only laying the list out renders the measured row"
         );
+    }
+
+    /// A view drawn before the page changes the measured row's height as it
+    /// draws, and the page writes the same model as it renders: the rows
+    /// are painted at the height the list's layout measured.
+    #[crate::test]
+    fn a_measured_row_a_view_drawn_before_resizes_is_painted_at_its_new_height_on_a_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (window, page) = open_writing(cx, MeasuredReads::Written);
+        let (writer, height) =
+            page.update(cx, |page, _| (page.writer.clone(), page.height.clone()));
+        assert_eq!(height.get(), ROW_HEIGHT);
+
+        cx.update(|cx| {
+            writer.update(cx, |writer, cx| {
+                writer.grow = true;
+                cx.notify();
+            })
+        });
+        // The rows are painted afresh, at another height.
+        assert_eq!(wheel(cx, window, -20.), Some(Decision::Repaint));
+        draw_asked_frames(cx, window);
+        assert_eq!(height.get(), 40., "the rows are painted at the new height");
     }
 }
