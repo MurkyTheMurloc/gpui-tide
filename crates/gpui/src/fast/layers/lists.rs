@@ -852,13 +852,11 @@ pub(crate) fn measure_item(
     id: Option<&GlobalElementId>,
     measure: impl FnOnce(&mut Window, &mut App) -> Size<Pixels>,
 ) -> Size<Pixels> {
-    if !LIST_LAYERS {
+    if !LIST_LAYERS || !COMPILED {
         return measure(window, cx);
     }
-    if !COMPILED || window.fast_layers.layers.is_empty() {
-        return measure(window, cx);
-    }
-    let Some(id) = id else {
+    // A list without a layer keeps no measured item.
+    let Some(id) = id.filter(|id| window.fast_layers.layers.contains_key(*id)) else {
         return measure(window, cx);
     };
     if let Some(size) = kept_item_size(window, cx, id) {
