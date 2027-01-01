@@ -8,6 +8,7 @@ mod parameter_extraction_tests;
 mod path_normalization_tests;
 
 // New tests for nested routing redesign (Phase 1: T004)
+#[cfg(feature = "cache")]
 mod cache; // T029 - LRU component cache
 mod nested; // T019, T042 - hierarchical resolution
 mod params; // T012 - RouteParams merging
