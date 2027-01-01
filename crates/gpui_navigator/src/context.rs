@@ -70,6 +70,7 @@ pub const DEFAULT_COMPONENT_CACHE_CAPACITY: usize = 128;
 /// let request = NavigationRequest::new("/dashboard".to_string());
 /// assert_eq!(request.to, "/dashboard");
 /// ```
+#[derive(Clone)]
 #[must_use]
 pub struct NavigationRequest {
     /// The path we're navigating from (if any)
@@ -422,21 +423,19 @@ impl GlobalRouter {
             }
 
             if !intent.resumed {
-                let futures = Self::collect_async_guards(&target_stack, cx, &request);
-                if !futures.is_empty() {
+                if let Some(work) = Self::start_first_async_guard(&target_stack, cx, &request) {
                     debug_log!(
-                        "Navigation to '{}' waits on {} async guard(s)",
+                        "Navigation to '{}' waits on async guard(s) ({} remaining after first)",
                         path,
-                        futures.len()
+                        work.remaining_guards.len()
                     );
                     self.nav_seq += 1;
                     self.pending = Some(PendingNavigation {
                         id: self.nav_seq,
                         intent,
                         redirect_depth,
-                        future: Rc::new(RefCell::new(Some(crate::guards::sequence_guard_futures(
-                            futures,
-                        )))),
+                        work: Rc::new(RefCell::new(Some(work))),
+                        task: Rc::new(RefCell::new(None)),
                     });
                     return NavigationResult::Pending { path };
                 }
@@ -769,29 +768,63 @@ impl GlobalRouter {
     // Async guards
     // ========================================================================
 
-    /// Collect the async parts of the target levels' guards (highest priority first).
+    /// Return all guards across `target_stack` sorted parent-before-child by
+    /// `(depth, Reverse(priority))`, so parent guards (such as an `AuthGuard`
+    /// on `/dashboard`) always run before child guards regardless of child priority.
     #[cfg(feature = "guard")]
-    fn collect_async_guards(
-        target_stack: &MatchStack,
-        cx: &App,
-        request: &NavigationRequest,
-    ) -> Vec<crate::guards::GuardFuture> {
-        let mut guards: Vec<&dyn crate::guards::RouteGuard> = target_stack
+    fn ordered_guards(target_stack: &MatchStack) -> Vec<(Arc<Route>, usize)> {
+        let mut guards: Vec<(usize, std::cmp::Reverse<i32>, Arc<Route>, usize)> = target_stack
             .entries()
             .iter()
-            .flat_map(|entry| entry.route.guards.iter().map(AsRef::as_ref))
+            .flat_map(|entry| {
+                entry.route.guards.iter().enumerate().map(move |(idx, guard)| {
+                    (
+                        entry.depth,
+                        std::cmp::Reverse(guard.priority()),
+                        Arc::clone(&entry.route),
+                        idx,
+                    )
+                })
+            })
             .collect();
-        guards.sort_by_key(|guard| std::cmp::Reverse(guard.priority()));
+        guards.sort_by_key(|(depth, priority, _, _)| (*depth, *priority));
         guards
             .into_iter()
-            .filter_map(|guard| guard.check_async(cx, request))
+            .map(|(_, _, route, idx)| (route, idx))
             .collect()
     }
 
-    /// Drop a navigation that is waiting on async guards.
+    /// Lazily start only the first async guard in `(depth, Reverse(priority))`
+    /// order; remaining guards are only invoked after prior futures return
+    /// `Continue`.
+    #[cfg(feature = "guard")]
+    fn start_first_async_guard(
+        target_stack: &MatchStack,
+        cx: &App,
+        request: &NavigationRequest,
+    ) -> Option<PendingAsyncWork> {
+        let ordered = Self::ordered_guards(target_stack);
+        let mut iter = ordered.into_iter();
+        while let Some((route, idx)) = iter.next() {
+            if let Some(first_future) = route.guards[idx].check_async(cx, request) {
+                return Some(PendingAsyncWork {
+                    first_future,
+                    remaining_guards: iter.collect(),
+                    request: request.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    /// Drop a navigation that is waiting on async guards, immediately cancelling
+    /// its spawned `gpui::Task<()>` and dropping any in-flight future.
     fn cancel_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
             debug_log!("Cancelling pending navigation to '{}'", pending.intent.path);
+            let _ = RefCell::borrow_mut(&pending.task).take();
+            #[cfg(feature = "guard")]
+            let _ = RefCell::borrow_mut(&pending.work).take();
         }
     }
 
@@ -807,11 +840,21 @@ impl GlobalRouter {
         self.pending.is_some()
     }
 
-    /// Take the future of the pending navigation, to be driven by the caller.
-    fn take_pending_future(&self) -> Option<(u64, crate::guards::GuardFuture)> {
+    /// Take the lazy async guard work of the pending navigation to be driven by the caller.
+    #[cfg(feature = "guard")]
+    fn take_pending_work(&self) -> Option<(u64, PendingAsyncWork)> {
         let pending = self.pending.as_ref()?;
-        let future = RefCell::borrow_mut(&pending.future).take()?;
-        Some((pending.id, future))
+        let work = RefCell::borrow_mut(&pending.work).take()?;
+        Some((pending.id, work))
+    }
+
+    /// Attach the spawned `gpui::Task<()>` to the pending navigation so
+    /// [`cancel_pending`](Self::cancel_pending) cancels it immediately on drop.
+    #[cfg(feature = "guard")]
+    fn attach_pending_task(&self, id: u64, task: gpui::Task<()>) {
+        if let Some(pending) = self.pending.as_ref().filter(|p| p.id == id) {
+            *RefCell::borrow_mut(&pending.task) = Some(task);
+        }
     }
 
     // ========================================================================
@@ -834,29 +877,37 @@ impl GlobalRouter {
 
     /// Collect and run guards for the target path.
     ///
-    /// Guards are taken from every level of the target's match stack, so a
-    /// guard on a parent route also protects its children (e.g. an `AuthGuard`
-    /// on `/dashboard` also guards `/dashboard/settings`), and only routes that
-    /// actually match contribute guards.
+    /// Guards are taken from every level of the target's match stack and sorted
+    /// by `(depth, Reverse(priority))` so parent guards (e.g. an `AuthGuard` on
+    /// `/dashboard`) always run before child guards regardless of child priority.
     #[cfg(feature = "guard")]
     fn run_guards(
         target_stack: &MatchStack,
         cx: &App,
         request: &NavigationRequest,
     ) -> NavigationAction {
-        let mut guards: Vec<&dyn crate::guards::RouteGuard> = target_stack
-            .entries()
-            .iter()
-            .flat_map(|entry| entry.route.guards.iter().map(AsRef::as_ref))
-            .collect();
+        let mut guards: Vec<(usize, std::cmp::Reverse<i32>, &dyn crate::guards::RouteGuard)> =
+            target_stack
+                .entries()
+                .iter()
+                .flat_map(|entry| {
+                    entry.route.guards.iter().map(move |guard| {
+                        (
+                            entry.depth,
+                            std::cmp::Reverse(guard.priority()),
+                            guard.as_ref(),
+                        )
+                    })
+                })
+                .collect();
 
-        // Sort by priority (higher first)
-        guards.sort_by_key(|guard| std::cmp::Reverse(guard.priority()));
+        // Sort parent-before-child, then highest priority first within each level.
+        guards.sort_by_key(|(depth, priority, _)| (*depth, *priority));
 
         debug_log!("Collected {} guards for '{}'", guards.len(), request.to);
 
         // Check each guard — first non-Continue result wins
-        for guard in guards {
+        for (_, _, guard) in guards {
             let result = guard.check(cx, request);
             trace_log!(
                 "Guard '{}' (priority {}) → {:?}",
@@ -1330,13 +1381,22 @@ impl NavIntent {
     }
 }
 
+#[cfg(feature = "guard")]
+struct PendingAsyncWork {
+    first_future: crate::guards::GuardFuture,
+    remaining_guards: Vec<(Arc<Route>, usize)>,
+    request: NavigationRequest,
+}
+
 /// A navigation waiting on async guards.
 #[derive(Clone)]
 struct PendingNavigation {
     id: u64,
     intent: NavIntent,
     redirect_depth: usize,
-    future: Rc<RefCell<Option<crate::guards::GuardFuture>>>,
+    #[cfg(feature = "guard")]
+    work: Rc<RefCell<Option<PendingAsyncWork>>>,
+    task: Rc<RefCell<Option<gpui::Task<()>>>>,
 }
 
 /// Lightweight delta restored when an `on_enter` hook denies or redirects.
@@ -2102,12 +2162,12 @@ fn drive_navigation_intent_with_depth(
             }
 
             if !intent.resumed {
-                let futures = GlobalRouter::collect_async_guards(&target_stack, cx, &request);
-                if !futures.is_empty() {
+                if let Some(work) = GlobalRouter::start_first_async_guard(&target_stack, cx, &request)
+                {
                     debug_log!(
-                        "Navigation to '{}' waits on {} async guard(s)",
+                        "Navigation to '{}' waits on async guard(s) ({} remaining after first)",
                         path,
-                        futures.len()
+                        work.remaining_guards.len()
                     );
                     cx.update_global::<GlobalRouter, _>(|router, _| {
                         router.nav_seq += 1;
@@ -2115,9 +2175,8 @@ fn drive_navigation_intent_with_depth(
                             id: router.nav_seq,
                             intent,
                             redirect_depth,
-                            future: Rc::new(RefCell::new(Some(
-                                crate::guards::sequence_guard_futures(futures),
-                            ))),
+                            work: Rc::new(RefCell::new(Some(work))),
+                            task: Rc::new(RefCell::new(None)),
                         });
                     });
                     drive_pending_navigation(cx);
@@ -2368,14 +2427,40 @@ fn redraw_routed_views(cx: &mut App) {
     }
 }
 
-/// Spawn the pending navigation's async guards on the foreground executor and
-/// finish the navigation when they resolve.
+/// Spawn the pending navigation's async guards lazily one-by-one on the
+/// foreground executor and store the `gpui::Task<()>` on `PendingNavigation` so
+/// cancelling or superseding the navigation drops the in-flight future.
+#[cfg(feature = "guard")]
 fn drive_pending_navigation(cx: &App) {
-    let Some((id, future)) = cx.global::<GlobalRouter>().take_pending_future() else {
+    let Some((id, work)) = cx.global::<GlobalRouter>().take_pending_work() else {
         return;
     };
-    cx.spawn(async move |cx| {
-        let action = future.await;
+    let task = cx.spawn(async move |cx| {
+        let mut action = work.first_future.await;
+        if matches!(action, NavigationAction::Continue) {
+            for (route, guard_idx) in work.remaining_guards {
+                let next = cx.update(|cx| {
+                    let is_current = cx
+                        .global::<GlobalRouter>()
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.id == id);
+                    if !is_current {
+                        return None;
+                    }
+                    route
+                        .guards
+                        .get(guard_idx)
+                        .and_then(|guard| guard.check_async(cx, &work.request))
+                });
+                if let Some(future) = next {
+                    action = future.await;
+                    if !matches!(action, NavigationAction::Continue) {
+                        break;
+                    }
+                }
+            }
+        }
         cx.update(|cx| {
             // Skip update_global and redraw_routed_views entirely if superseded.
             let is_current = cx
@@ -2391,6 +2476,8 @@ fn drive_pending_navigation(cx: &App) {
             let Some(pending) = pending else {
                 return;
             };
+            // Sync guards are re-checked on resume so state mutations that
+            // happened while awaiting async guards are respected.
             match action {
                 NavigationAction::Continue => {
                     let mut intent = pending.intent;
@@ -2417,8 +2504,8 @@ fn drive_pending_navigation(cx: &App) {
                 }
             }
         });
-    })
-    .detach();
+    });
+    cx.global::<GlobalRouter>().attach_pending_task(id, task);
 }
 
 // ============================================================================
@@ -3434,5 +3521,126 @@ mod tests {
         // Cache stayed bounded (never grew to 400).
         let snap_len = state.cache_len();
         assert!(snap_len <= 256, "cache grew past cap: {snap_len}");
+    }
+
+    // ========================================================================
+    // SID-1910: Guard order (parent before child), async task cancel & laziness
+    // ========================================================================
+
+    #[gpui::test]
+    #[cfg(feature = "guard")]
+    fn test_parent_guard_runs_before_higher_priority_child_guard(cx: &mut TestAppContext) {
+        use crate::{AuthGuard, NavigationAction, RouteGuard};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct HighPriorityChildGuard(Arc<AtomicBool>);
+        impl RouteGuard for HighPriorityChildGuard {
+            fn check(&self, _: &App, _: &NavigationRequest) -> NavigationAction {
+                self.0.store(true, Ordering::SeqCst);
+                NavigationAction::Continue
+            }
+            fn priority(&self) -> i32 {
+                999 // Higher than AuthGuard (100), but on a child route!
+            }
+        }
+
+        let child_ran = Arc::new(AtomicBool::new(false));
+        let child_flag = child_ran.clone();
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(Route::view("/", || gpui::div().into_any_element()));
+                router.add_route(Route::view("/login", || gpui::div().into_any_element()));
+                router.add_route(
+                    Route::view("/dashboard", || gpui::div().into_any_element())
+                        .guard(AuthGuard::new(|_| false, "/login"))
+                        .child(
+                            Route::view("secret", || gpui::div().into_any_element())
+                                .guard(HighPriorityChildGuard(child_flag))
+                                .into(),
+                        ),
+                );
+            });
+        });
+
+        let res = cx.update(|cx| Navigator::try_push(cx, "/dashboard/secret"));
+        assert!(res.is_success());
+        assert_eq!(cx.read(Navigator::current_path), "/login");
+        assert!(
+            !child_ran.load(Ordering::SeqCst),
+            "parent AuthGuard must run before child guard regardless of child priority"
+        );
+    }
+
+    #[gpui::test]
+    #[cfg(feature = "guard")]
+    fn test_async_guard_cancellation_drops_future_and_runs_lazily(cx: &mut TestAppContext) {
+        use crate::{async_guard_fn, NavigationAction};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct DropWatch(Arc<AtomicBool>);
+        impl Drop for DropWatch {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_in_fut = dropped.clone();
+        let second_started = Arc::new(AtomicUsize::new(0));
+        let second_flag = second_started.clone();
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(Route::view("/", || gpui::div().into_any_element()));
+                router.add_route(Route::view("/other", || gpui::div().into_any_element()));
+                // Route with a pending async guard that never resolves on its own
+                router.add_route(
+                    Route::view("/slow", || gpui::div().into_any_element()).guard(
+                        async_guard_fn(move |_, _| {
+                            let guard_drop = DropWatch(dropped_in_fut.clone());
+                            async move {
+                                let _keep = guard_drop;
+                                std::future::pending::<()>().await;
+                                NavigationAction::Continue
+                            }
+                        }),
+                    ),
+                );
+                // Route with two async guards: first denies immediately, second must NEVER start
+                router.add_route(
+                    Route::view("/lazy", || gpui::div().into_any_element())
+                        .guard(async_guard_fn(|_, _| async {
+                            NavigationAction::deny("first failed")
+                        }))
+                        .guard(async_guard_fn(move |_, _| {
+                            second_flag.fetch_add(1, Ordering::SeqCst);
+                            async { NavigationAction::Continue }
+                        })),
+                );
+            });
+        });
+
+        // 1. Start slow async navigation, then supersede with /other -> future must be dropped!
+        let res = cx.update(|cx| Navigator::try_push(cx, "/slow"));
+        assert!(res.is_pending());
+        assert!(!dropped.load(Ordering::SeqCst));
+        cx.update(|cx| Navigator::push(cx, "/other"));
+        cx.run_until_parked();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "cancelling/superseding a pending navigation must drop its spawned Task and future"
+        );
+
+        // 2. Lazy sequential execution: first async guard denies -> second check_async never runs.
+        let res = cx.update(|cx| Navigator::try_push(cx, "/lazy"));
+        assert!(res.is_pending());
+        cx.run_until_parked();
+        assert_eq!(cx.read(Navigator::current_path), "/other");
+        assert_eq!(
+            second_started.load(Ordering::SeqCst),
+            0,
+            "second async guard must not be invoked when the first async guard denies"
+        );
     }
 }

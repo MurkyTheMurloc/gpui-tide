@@ -116,7 +116,14 @@ pub trait RouteGuard: Send + Sync + 'static {
     /// route has returned [`NavigationAction::Continue`]. Returning `Some`
     /// makes the navigation pending: the router keeps showing the current page
     /// until the future resolves, then continues (or blocks/redirects) based
-    /// on its result. A newer navigation cancels a pending one.
+    /// on its result. A newer navigation cancels the pending task and drops
+    /// its in-flight future.
+    ///
+    /// Async guards are evaluated lazily in `(depth, Reverse(priority))` order:
+    /// if an earlier async guard denies or redirects, later async guards are
+    /// not started. When all async guards return `Continue`, navigation resumes
+    /// and re-runs synchronous guards so any state changes that occurred while
+    /// awaiting are respected.
     ///
     /// Async guards only run when navigating through [`Navigator`](crate::Navigator)
     /// or [`navigate`](crate::navigate), which own the `App` needed to spawn
@@ -565,20 +572,22 @@ impl Default for GuardBuilder {
 
 /// Inverts a guard result.
 ///
-/// - `Continue` becomes `Deny`
-/// - `Deny` becomes `Continue`
-/// - `Redirect` is preserved as-is
+/// - `Continue` (inner guard allowed) becomes `Deny`, or `Redirect` if
+///   [`with_redirect`](Self::with_redirect) was configured.
+/// - `Deny` or `Redirect` (inner guard rejected) becomes `Continue`.
 ///
 /// # Example
 ///
 /// ```no_run
 /// use gpui_navigator::{NotGuard, AuthGuard};
 ///
-/// // Allow only if NOT authenticated (e.g. for a login page)
-/// let guard = NotGuard::new(AuthGuard::new(|_| true, "/login"));
+/// // Allow `/login` only if NOT authenticated; redirect authenticated users to `/dashboard`.
+/// let guest_only = NotGuard::new(AuthGuard::new(|_| true, "/login"))
+///     .with_redirect("/dashboard");
 /// ```
 pub struct NotGuard {
     guard: Box<dyn RouteGuard>,
+    redirect_to: Option<String>,
 }
 
 impl NotGuard {
@@ -586,30 +595,47 @@ impl NotGuard {
     pub fn new<G: RouteGuard>(guard: G) -> Self {
         Self {
             guard: Box::new(guard),
+            redirect_to: None,
+        }
+    }
+
+    /// Redirect to `path` instead of denying when the inner guard allows access.
+    #[must_use]
+    pub fn with_redirect(mut self, path: impl Into<String>) -> Self {
+        self.redirect_to = Some(path.into());
+        self
+    }
+
+    fn invert(&self, action: NavigationAction) -> NavigationAction {
+        match action {
+            NavigationAction::Continue => self.redirect_to.as_ref().map_or_else(
+                || NavigationAction::deny("Inverted: guard allowed but NOT expected"),
+                |to| NavigationAction::redirect(to.clone()),
+            ),
+            NavigationAction::Deny { .. } | NavigationAction::Redirect { .. } => {
+                NavigationAction::Continue
+            }
         }
     }
 }
 
 impl RouteGuard for NotGuard {
     fn check(&self, cx: &App, request: &NavigationRequest) -> NavigationAction {
-        match self.guard.check(cx, request) {
-            NavigationAction::Continue => {
-                NavigationAction::deny("Inverted: guard allowed but NOT expected")
-            }
-            NavigationAction::Deny { .. } => NavigationAction::Continue,
-            redirect @ NavigationAction::Redirect { .. } => redirect,
-        }
+        self.invert(self.guard.check(cx, request))
     }
 
     fn check_async(&self, cx: &App, request: &NavigationRequest) -> Option<GuardFuture> {
         let inner = self.guard.check_async(cx, request)?;
+        let redirect_to = self.redirect_to.clone();
         Some(Box::pin(async move {
             match inner.await {
-                NavigationAction::Continue => {
-                    NavigationAction::deny("Inverted: guard allowed but NOT expected")
+                NavigationAction::Continue => redirect_to.map_or_else(
+                    || NavigationAction::deny("Inverted: guard allowed but NOT expected"),
+                    NavigationAction::redirect,
+                ),
+                NavigationAction::Deny { .. } | NavigationAction::Redirect { .. } => {
+                    NavigationAction::Continue
                 }
-                NavigationAction::Deny { .. } => NavigationAction::Continue,
-                redirect @ NavigationAction::Redirect { .. } => redirect,
             }
         }))
     }
@@ -793,11 +819,17 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_not_guard_preserves_redirect(cx: &mut gpui::TestAppContext) {
-        let guard = NotGuard::new(guard_fn(|_, _| NavigationAction::redirect("/somewhere")));
-        let request = make_request("/test");
+    fn test_not_guard_inverts_redirect(cx: &mut gpui::TestAppContext) {
+        let guard = NotGuard::new(AuthGuard::new(|_| false, "/login"));
+        let request = make_request("/login");
         let result = cx.update(|cx| guard.check(cx, &request));
-        assert!(result.is_redirect());
-        assert_eq!(result.redirect_path(), Some("/somewhere"));
+        assert!(
+            result.is_continue(),
+            "NotGuard must treat inner Redirect (rejection) as Continue to avoid redirect loops"
+        );
+
+        let authed = NotGuard::new(AuthGuard::new(|_| true, "/login")).with_redirect("/dashboard");
+        let result = cx.update(|cx| authed.check(cx, &request));
+        assert_eq!(result.redirect_path(), Some("/dashboard"));
     }
 }
