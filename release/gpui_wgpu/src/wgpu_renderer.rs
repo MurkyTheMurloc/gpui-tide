@@ -2277,10 +2277,12 @@ impl WgpuRendererCore {
             is_bgr: self.is_bgr as u32,
             _pad: 0,
         };
-        self.resources.queue.write_buffer(
+        crate::fast::globals::GammaCache::write_if_changed(
+            &mut self.fast_frame.gamma,
+            &self.resources.queue,
             &self.resources.globals_buffer,
             self.gamma_offset,
-            bytemuck::bytes_of(&gamma_params),
+            &gamma_params,
         );
 
         self.record_frame(scene, target_view, size, clear_color)
@@ -2307,6 +2309,7 @@ impl WgpuRendererCore {
             return Ok(submission);
         }
         crate::fast::bind_groups::BindGroupCache::begin_frame(&mut self.fast_frame.bind_groups);
+        crate::fast::frame::prepare_fallback_layers(self, scene)?;
         let mut instance_offset = 0;
         let filtered = !(scene.backdrops.is_empty() && scene.effects.is_empty())
             && !self.uses_webgl_instance_data;
@@ -2582,6 +2585,11 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
+                    PrimitiveBatch::PolychromeSprites { texture_id, range }
+                        if crate::fast::frame::draw_fallback_layer_tiles(
+                            self, scene, &instance_bindings.polychrome_sprites.bind_group,
+                            instance_bindings.polychrome_sprites.first_instance, texture_id, range.clone(), &mut pass,
+                        ) => {}
                     PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                         self.draw_sprites(
                             &instance_bindings.polychrome_sprites,
@@ -2887,6 +2895,9 @@ impl WgpuRendererCore {
         for texture_id in texture_ids {
             // A dynamic texture's id never reaches the atlas. Its view can change under one id, so
             // its bind group is looked up by view, in the frame's bind group cache.
+            if crate::fast::layers::composite::is_layer_texture(texture_id) {
+                continue;
+            }
             if let Some(id) = gpui::DynamicTextureId::from_atlas_texture_id(texture_id) {
                 let Some(view) = crate::fast::dynamic_textures::TextureStore::view(
                     &self.fast_dynamic_textures,

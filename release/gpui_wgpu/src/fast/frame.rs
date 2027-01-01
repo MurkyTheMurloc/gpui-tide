@@ -46,6 +46,7 @@ use crate::wgpu_renderer::{
 pub(crate) struct FrameState {
     pub(crate) bind_groups: BindGroupCache,
     pub(crate) globals: SceneGlobals,
+    pub(crate) gamma: crate::fast::globals::GammaCache,
     pub(crate) depth: DepthTargets,
     pub(crate) layers: TileCache,
     pub(crate) clips: crate::fast::rounded_clip::ClipPool,
@@ -246,12 +247,185 @@ pub(crate) fn record_frame(
 }
 
 /// Whether this recorder can draw `scene`. Filtered layers, backdrops and custom shaders are
-/// drawn only by the renderer's own pass loop, so a scene holding any of them is left to it,
-/// unless it composites layers, which only this recorder can: those then draw plainly for the
-/// frame, and `gpui::fast::layers::active` keeps the next one off layers.
+/// drawn only by the renderer's own pass loop, which also rasterizes and composites ordinary
+/// scroll layer tiles via [`prepare_fallback_layers`] / [`draw_fallback_layer_tiles`]. Only a
+/// scene with rounded-clip groups still forces this recorder.
 pub(crate) fn can_record(scene: &Scene) -> bool {
-    !scene.layers.frames.is_empty()
-        || (scene.effects.is_empty() && scene.backdrops.is_empty() && scene.shaders.is_empty())
+    let has_filters =
+        !scene.effects.is_empty() || !scene.backdrops.is_empty() || !scene.shaders.is_empty();
+    if !has_filters {
+        return true;
+    }
+    scene
+        .polychrome_sprites
+        .iter()
+        .any(|sprite| crate::fast::rounded_clip::group(scene, sprite.tile.texture_id).is_some())
+}
+
+/// Rasterizes any uncached scroll layer tiles needed by `scene` before
+/// `WgpuRendererCore`'s filtered pass loop draws `scene`.
+pub(crate) fn prepare_fallback_layers(
+    renderer: &mut WgpuRendererCore,
+    scene: &Scene,
+) -> Result<()> {
+    if scene.layers.frames.is_empty() {
+        return Ok(());
+    }
+    let mut state = std::mem::take(renderer.frame_state());
+    let result = rasterize_fallback_layers(renderer, &mut state, scene);
+    *renderer.frame_state() = state;
+    result
+}
+
+fn rasterize_fallback_layers(
+    host: &mut impl FrameHost,
+    state: &mut FrameState,
+    scene: &Scene,
+) -> Result<()> {
+    let planned = state
+        .layers
+        .begin_frame(&scene.layers, composite::composited_tiles(scene));
+    let rasters = raster::plan(&scene.layers, &planned);
+    if rasters.is_empty() {
+        let target = host.target()?;
+        state.layers.prepare(&target, &scene.layers, &planned);
+        return Ok(());
+    }
+
+    state.depth.begin_frame();
+    state.clips.begin_frame();
+
+    let mut paints = std::mem::take(&mut state.paints);
+    let mut curves = std::mem::take(&mut state.curves);
+    let mut tiles = std::mem::take(&mut state.tiles);
+    let mut path_data = PathData {
+        paints: &mut paints,
+        curves: &mut curves,
+        tiles: &mut tiles,
+    };
+    let mut scenes = Vec::with_capacity(rasters.len());
+    let mut raster_indices = Vec::with_capacity(rasters.len());
+    for raster in &rasters {
+        let tile_size = scene.layers.frames[raster.layer].tile_size;
+        raster_indices.push(plan_scene(
+            &raster.scene,
+            (tile_size, tile_size),
+            false,
+            &mut scenes,
+            &mut path_data,
+        ));
+    }
+
+    let result = upload(host, &state.bind_groups, &scenes, &paints, &curves, &tiles).and_then(
+        |(uploads, paths)| {
+            let target = host.target()?;
+            state.layers.prepare(&target, &scene.layers, &planned);
+            let mut globals = std::mem::take(&mut state.scene_globals);
+            globals.clear();
+            globals.extend(scenes.iter().zip(&uploads).map(|(plan, upload)| {
+                let quad_count = upload.quads.first + plan.scene.quads.len() as u32;
+                GlobalParams {
+                    viewport_size: [plan.viewport.0 as f32, plan.viewport.1 as f32],
+                    path_paint_base: paths.paint_base,
+                    path_curve_base: paths.curve_base,
+                    depth_scale: quad_depth_scale(quad_count as usize),
+                    quad_count,
+                    premultiplied_alpha: target.premultiplied_alpha as u32,
+                    pad: plan.clipped as u32,
+                }
+            }));
+            state.globals.write(&target, &globals);
+            for raster in &rasters {
+                let tile_size = scene.layers.frames[raster.layer].tile_size;
+                state.depth.ensure(target.device, tile_size, tile_size);
+            }
+            let graph = DrawGraph {
+                scenes: &scenes,
+                uploads: &uploads,
+                paths: &paths,
+            };
+            let mut encoder =
+                target
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("fallback_layer_tile_encoder"),
+                    });
+            for (tile, &scene_index) in rasters.iter().zip(&raster_indices) {
+                raster::rasterize(
+                    &target,
+                    state,
+                    &globals,
+                    &mut encoder,
+                    &scene.layers,
+                    tile,
+                    scene_index,
+                    &graph,
+                );
+            }
+            target.queue.submit(Some(encoder.finish()));
+            state.scene_globals = globals;
+            Ok(())
+        },
+    );
+    if result.is_err() {
+        state.layers.clear();
+    }
+
+    drop(scenes);
+    paints.clear();
+    curves.clear();
+    tiles.clear();
+    state.paints = paints;
+    state.curves = curves;
+    state.tiles = tiles;
+    result
+}
+
+/// Draws a batch of scroll layer tile sprites on `WgpuRendererCore`'s filtered
+/// pass loop. Returns `true` when `texture_id` belonged to a scroll layer.
+pub(crate) fn draw_fallback_layer_tiles(
+    renderer: &WgpuRendererCore,
+    scene: &Scene,
+    bind_group: &wgpu::BindGroup,
+    first_instance: u32,
+    texture_id: AtlasTextureId,
+    range: Range<usize>,
+    pass: &mut wgpu::RenderPass<'_>,
+) -> bool {
+    if !composite::is_layer_texture(texture_id) {
+        return false;
+    }
+    if range.is_empty() {
+        return true;
+    }
+    let resources = renderer.resources();
+    let sprites = &scene.polychrome_sprites;
+    for run in composite::tile_runs(sprites, range) {
+        let Some(view) = composite::texture_for_batch(
+            &renderer.fast_frame.layers,
+            texture_id,
+            &sprites[run.clone()],
+        ) else {
+            continue;
+        };
+        let texture = crate::fast::bind_groups::BindGroupCache::texture(
+            &renderer.fast_frame.bind_groups,
+            &resources.device,
+            &resources.bind_group_layouts.texture,
+            &resources.atlas_sampler,
+            "layer_tile_bind_group",
+            view,
+        );
+        pass.set_pipeline(&resources.pipelines.poly_sprites);
+        crate::fast::rounded_clip::bind_unmasked(pass, resources);
+        pass.set_bind_group(1, bind_group, &[]);
+        pass.set_bind_group(2, &texture, &[]);
+        pass.draw(
+            0..4,
+            (first_instance + run.start as u32)..(first_instance + run.end as u32),
+        );
+    }
+    true
 }
 
 /// Records `scene` into `frame_view`, of `size`, cleared to `clear` first, and
@@ -858,7 +1032,7 @@ pub(crate) fn draw_scene(
         let clip_offset = step
             .clip
             .map_or(0, |index| (index as u32 + 1) * clip_alignment);
-        pass.set_bind_group(3, clip_binding, &[clip_offset]);
+        bound.set_bind_group_with_offset(&mut pass, 3, clip_binding, clip_offset);
         if viewport != Some(step.depth) {
             pass.set_viewport(
                 0.,
@@ -1060,3 +1234,30 @@ fn draw_batch(
 
 #[cfg(all(test, feature = "test-support", not(target_family = "wasm")))]
 mod tests;
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn can_record_hands_filtered_scroll_layer_scenes_to_fallback_loop() {
+        let mut scene = Scene::default();
+        assert!(can_record(&scene));
+
+        scene.backdrops.push(gpui::Backdrop::default());
+        assert!(!can_record(&scene));
+
+        scene.layers.frames.push(gpui::LayerFrame {
+            key: gpui::LayerKey(1),
+            generation: 1,
+            tile_size: 256,
+            background: gpui::Rgba::default(),
+            content: gpui::LayerContent::default(),
+            dirty_tiles: Vec::new(),
+        });
+        assert!(
+            !can_record(&scene),
+            "ordinary scroll layers alongside filters should use the filtered pass loop instead of flashing unfiltered"
+        );
+    }
+}
