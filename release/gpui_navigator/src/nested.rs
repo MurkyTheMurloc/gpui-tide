@@ -90,20 +90,22 @@ pub fn normalize_path(path: &'_ str) -> Cow<'_, str> {
         return Cow::Borrowed(path);
     }
 
-    let has_leading = path.starts_with('/');
-    let has_trailing = path.ends_with('/');
-
-    // Already normalized: has leading, no trailing
-    if has_leading && !has_trailing {
+    // Already normalized: leading slash, no trailing slash, no consecutive slashes
+    if path.starts_with('/') && !path.ends_with('/') && !path.contains("//") {
         return Cow::Borrowed(path);
     }
 
-    // Need to normalize
-    let trimmed = path.trim_matches('/');
-    if trimmed.is_empty() {
+    // Collapse duplicate slashes and ensure a single leading slash without trailing slash
+    let mut normalized = String::with_capacity(path.len() + 1);
+    for segment in path.split('/').filter(|s| !s.is_empty()) {
+        normalized.push('/');
+        normalized.push_str(segment);
+    }
+
+    if normalized.is_empty() {
         Cow::Borrowed("/")
     } else {
-        Cow::Owned(format!("/{trimmed}"))
+        Cow::Owned(normalized)
     }
 }
 
@@ -135,7 +137,9 @@ pub fn extract_param_name(segment: &'_ str) -> Cow<'_, str> {
 /// Resolve a child route with recursion depth tracking (T031)
 ///
 /// Public wrapper that starts recursion depth tracking at 0.
-/// Use this function for all external calls.
+/// Delegates segment, parameter, constraint, query-string, and multi-segment
+/// matching to [`crate::matcher`] so behavior matches the main match-stack
+/// resolver.
 #[must_use]
 pub fn resolve_child_route(
     parent_route: &Arc<Route>,
@@ -143,53 +147,44 @@ pub fn resolve_child_route(
     parent_params: &RouteParams,
     outlet_name: Option<&str>,
 ) -> Option<ResolvedChildRoute> {
-    resolve_child_route_impl(parent_route, current_path, parent_params, outlet_name, 0)
-}
-
-/// Internal implementation with recursion depth tracking (T031)
-///
-/// Prevents infinite loops by enforcing `MAX_RECURSION_DEPTH` limit.
-/// Returns None if depth exceeded.
-#[allow(clippy::too_many_lines)]
-fn resolve_child_route_impl(
-    parent_route: &Arc<Route>,
-    current_path: &str,
-    parent_params: &RouteParams,
-    outlet_name: Option<&str>,
-    depth: usize,
-) -> Option<ResolvedChildRoute> {
-    // T031: Check recursion depth limit
-    if depth >= MAX_RECURSION_DEPTH {
-        warn_log!(
-            "Maximum recursion depth ({}) exceeded while resolving path '{}' from parent '{}'",
-            MAX_RECURSION_DEPTH,
-            current_path,
-            parent_route.config.path
-        );
-        return None;
-    }
-    // T051: Explicit check for empty current path - normalize to root
     let normalized_current = if current_path.is_empty() {
         "/"
     } else {
         current_path
     };
 
-    // T050: Explicit check for root path - should match index route
-    let is_root_path = normalized_current == "/";
+    let all_segments = crate::matcher::segments(normalized_current)?;
+    let parent_trimmed = trim_slashes(&parent_route.config.path);
 
-    trace_log!(
-        "resolve_child_route: parent='{}', current_path='{}' (normalized='{}', is_root={}), children={}, outlet_name={:?}",
-        parent_route.config.path,
-        current_path,
-        normalized_current,
-        is_root_path,
-        parent_route.get_children().len(),
-        outlet_name
-    );
-    // Get the children for this outlet (named or default)
+    let remaining = if parent_trimmed.is_empty() || parent_trimmed.starts_with(':') {
+        all_segments.as_slice()
+    } else {
+        let (consumed, _) = crate::matcher::match_prefix_captures(parent_trimmed, &all_segments)?;
+        &all_segments[consumed..]
+    };
+
+    resolve_child_segments(parent_route, remaining, parent_params, outlet_name, 0)
+}
+
+/// Internal segment-based recursive child resolver with recursion depth tracking (T031).
+fn resolve_child_segments(
+    parent_route: &Arc<Route>,
+    remaining: &[&str],
+    parent_params: &RouteParams,
+    outlet_name: Option<&str>,
+    depth: usize,
+) -> Option<ResolvedChildRoute> {
+    if depth >= MAX_RECURSION_DEPTH {
+        warn_log!(
+            "Maximum recursion depth ({}) exceeded while resolving segments {:?} from parent '{}'",
+            MAX_RECURSION_DEPTH,
+            remaining,
+            parent_route.config.path
+        );
+        return None;
+    }
+
     let children = if let Some(name) = outlet_name {
-        // Named outlet - get children from named_children map
         if let Some(named_children) = parent_route.get_named_children(name) {
             trace_log!(
                 "Using named outlet '{}' with {} children",
@@ -198,7 +193,6 @@ fn resolve_child_route_impl(
             );
             named_children
         } else {
-            // T060: Improved error message with available outlets list
             let available_outlets: Vec<&str> = parent_route.named_outlet_names();
             if available_outlets.is_empty() {
                 warn_log!(
@@ -217,7 +211,6 @@ fn resolve_child_route_impl(
             return None;
         }
     } else {
-        // Default outlet - use regular children
         parent_route.get_children()
     };
 
@@ -226,107 +219,52 @@ fn resolve_child_route_impl(
         return None;
     }
 
-    // Strip slashes for comparison — avoids repeated normalize_path allocations
-    let parent_trimmed = trim_slashes(&parent_route.config.path);
-    let current_trimmed = trim_slashes(normalized_current);
-
-    // Extract the remaining path after stripping the parent prefix
-    let remaining = if parent_trimmed.starts_with(':') {
-        // Parameter route — no static prefix to strip
-        current_trimmed
-    } else if parent_trimmed.is_empty() {
-        // Root parent — entire current path is the remainder
-        current_trimmed
-    } else {
-        // Static parent — strip its prefix and any leading slash.
-        // If the current path doesn't start with the parent, there is no match.
-        current_trimmed
-            .strip_prefix(parent_trimmed)?
-            .trim_start_matches('/')
-    };
-
-    trace_log!(
-        "  parent_trimmed='{}', current_trimmed='{}', remaining='{}'",
-        parent_trimmed,
-        current_trimmed,
-        remaining
-    );
-
     if remaining.is_empty() {
-        // No child path, look for index route
         return find_index_route(children, parent_params.clone());
     }
 
-    // Split remaining path into segments
-    let segments: Vec<&str> = remaining.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() {
-        return find_index_route(children, parent_params.clone());
-    }
-
-    let first_segment = segments[0];
-    trace_log!("  first_segment: '{}'", first_segment);
-
-    // Try to match first segment against child routes
     for child in children {
-        let child_path = child.config.path.trim_start_matches('/');
+        let child_path = trim_slashes(&child.config.path);
 
-        // Check for exact match or parameter match
-        if child_path == first_segment || child_path.starts_with(':') {
-            trace_log!("  matched: '{}'", child_path);
-            // Found matching child!
-            let mut combined_params = parent_params.clone();
-
-            // If this is a parameter route, extract the parameter (BUG-003: use extract_param_name)
-            if child_path.starts_with(':') {
-                let param_name = extract_param_name(child_path);
-
-                // T047: Warn on parameter collision (debug mode)
-                #[cfg(debug_assertions)]
-                if parent_params.contains(&param_name) {
-                    warn_log!(
-                        "Parameter collision: child route '{}' shadows parent parameter '{}' (parent value: '{}', child value: '{}')",
-                        child.config.path,
-                        param_name,
-                        parent_params.get(&param_name).map_or("<none>", String::as_str),
-                        first_segment
-                    );
-                }
-
-                combined_params.insert(param_name.to_string(), first_segment.to_string());
+        if child_path.is_empty() {
+            if let Some(found) =
+                resolve_child_segments(child, remaining, parent_params, outlet_name, depth + 1)
+            {
+                return Some(found);
             }
+            continue;
+        }
 
-            // BUG-002: Handle nested parameters in deeper child paths (recursive resolution)
-            if segments.len() > 1 {
-                // More segments remaining - recursively resolve deeper levels
-                trace_log!("  recursing for remaining {} segments", segments.len() - 1);
+        let Some((consumed, captured)) =
+            crate::matcher::match_prefix_captures(child_path, remaining)
+        else {
+            continue;
+        };
 
-                // Construct path for recursive call:
-                // - For parameter routes: pass remaining segments only (parameter has no prefix)
-                // - For static routes: include the matched segment (so it can strip its own prefix)
-                let remaining_path = if child_path.starts_with(':') {
-                    // Parameter route - pass segments after the matched one
-                    format!("/{}", segments[1..].join("/"))
-                } else {
-                    // Static route - include the matched segment so it can strip its prefix
-                    format!("/{}", segments.join("/"))
-                };
-                trace_log!("  remaining_path for recursion: '{}'", remaining_path);
-
-                // Recursively resolve the child route with the remaining path (T031: pass depth + 1)
-                if let Some((grandchild, grandchild_params)) = resolve_child_route_impl(
-                    child,
-                    &remaining_path,
-                    &combined_params,
-                    outlet_name,
-                    depth + 1,
-                ) {
-                    return Some((grandchild, grandchild_params));
-                }
-                // If recursive resolution fails, continue to next child
-                continue;
+        let mut combined_params = parent_params.clone();
+        for (name, value) in captured {
+            #[cfg(debug_assertions)]
+            if parent_params.contains(name) {
+                warn_log!(
+                    "Parameter collision: child route '{}' shadows parent parameter '{}' (parent value: '{}', child value: '{}')",
+                    child.config.path,
+                    name,
+                    parent_params.get(name).map_or("<none>", String::as_str),
+                    value
+                );
             }
+            combined_params.insert(name, value);
+        }
 
+        let after = &remaining[consumed..];
+        if after.is_empty() {
             return Some((Arc::clone(child), combined_params));
+        }
+
+        if let Some(found) =
+            resolve_child_segments(child, after, &combined_params, outlet_name, depth + 1)
+        {
+            return Some(found);
         }
     }
 

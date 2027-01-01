@@ -159,14 +159,15 @@ mod context;
 
 // Re-export main types for convenient access
 pub use actions::{
-    bind_navigation_keys, on_route_change, register_navigation_actions, with_mouse_navigation,
-    GoBack, GoForward,
+    bind_navigation_keys, on_route_change, on_route_change_in, register_navigation_actions,
+    with_mouse_navigation, GoBack, GoForward,
 };
 #[cfg(feature = "cache")]
 pub use cache::{CacheStats, RouteCache, RouteId};
 pub use context::{
-    current_path, init_router, navigate, GlobalRouter, NavigationRequest, Navigator,
-    NavigatorHandle, UseRouter, DEFAULT_COMPONENT_CACHE_CAPACITY,
+    current_path, init_router, init_router_for_window, init_window_router, navigate,
+    remove_window_router, try_router, try_router_for_window, GlobalRouter, NavigationRequest,
+    Navigator, NavigatorHandle, UseRouter, WindowNavigatorHandle, DEFAULT_COMPONENT_CACHE_CAPACITY,
 };
 pub use error::{ErrorHandler, ErrorHandlers, NavigationError, NavigationResult, NotFoundHandler};
 #[cfg(feature = "guard")]
@@ -193,9 +194,9 @@ pub use transition::{
     SlideDirection, Transition, TransitionConfig, TransitionStyle,
 };
 pub use widgets::{
-    is_link_active, render_router_outlet, router_debug_panel, router_link, router_outlet,
-    router_outlet_named, router_view, ActiveMatch, DefaultPages, RouterLink, RouterOutlet,
-    RouterView,
+    is_link_active, render_router_outlet, router_debug_panel, router_debug_panel_in, router_link,
+    router_link_in, router_outlet, router_outlet_named, router_view, ActiveMatch, DefaultPageTheme,
+    DefaultPages, RouterLink, RouterOutlet, RouterView,
 };
 
 use std::collections::HashMap;

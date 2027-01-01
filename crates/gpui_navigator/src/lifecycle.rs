@@ -203,6 +203,14 @@ pub trait RouteLifecycle: Send + Sync + 'static {
         let _ = page;
         self.can_deactivate(cx)
     }
+
+    /// Whether this lifecycle can deny or redirect in [`on_enter`](Self::on_enter).
+    ///
+    /// Defaults to `true`. Leave-only adapters like [`Route::can_leave`] override
+    /// this to `false` so the router skips rollback bookkeeping on entry.
+    fn has_enter_hook(&self) -> bool {
+        true
+    }
 }
 
 /// Lifecycle created by [`Route::can_leave`](crate::Route::can_leave).
@@ -233,6 +241,12 @@ where
             .map_or(NavigationAction::Continue, |inner| {
                 inner.on_enter(cx, request)
             })
+    }
+
+    fn has_enter_hook(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.has_enter_hook())
     }
 
     fn on_exit(&self, cx: &App) -> NavigationAction {
