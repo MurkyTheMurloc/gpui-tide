@@ -60,7 +60,7 @@ use crate::params::RouteParams;
 use crate::transition::TransitionConfig;
 use crate::{trace_log, warn_log, RouteMatch};
 use gpui::{
-    AnyElement, AnyView, App, AppContext, BorrowAppContext, Context, IntoElement, Render, Window,
+    AnyElement, AnyView, App, AppContext, Context, IntoElement, Render, Window,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -319,37 +319,66 @@ pub type RouteRef = Arc<Route>;
 fn get_or_create_cached_component<T: Render + 'static>(
     window: &mut Window,
     cx: &mut App,
+    route_id: u64,
+    route_path: &str,
     key: String,
     create: impl FnOnce(&mut Window, &mut Context<'_, T>) -> T,
 ) -> AnyElement {
-    // Check the global component cache first (survives across navigations)
-    if let Some(router) = cx.try_global::<crate::context::GlobalRouter>() {
-        if let Some(cached) = router.get_cached_component(&key) {
-            return cached.clone().into_any_element();
+    let window_id = window.window_handle().window_id();
+
+    // Check the window's router (falling back to global router) with per-WindowId
+    // component isolation so two windows never share window-bound entities/FocusHandles.
+    if let Some(router) = crate::context::try_router_for_window(cx, window_id) {
+        if let Some(cached) = router.get_cached_component_for_window(window_id, &key) {
+            return cached.into_any_element();
         }
     }
 
-    // Not cached — create a new entity and cache it
+    // Not cached — create a new entity and cache it without `update_global`,
+    // which would otherwise trigger retained-mode redraws of every observer.
     let entity: gpui::Entity<T> = cx.new(|cx| create(window, cx));
     let view: AnyView = entity.into();
 
-    if cx.try_global::<crate::context::GlobalRouter>().is_some() {
-        cx.update_global::<crate::context::GlobalRouter, _>(
-            |router: &mut crate::context::GlobalRouter, _| {
-                router.cache_component(key, view.clone());
-            },
-        );
+    if let Some(router) = crate::context::try_router_for_window(cx, window_id) {
+        router.cache_route_component_for_window(window_id, route_id, route_path, key, view.clone());
     }
 
     view.into_any_element()
 }
 
-/// Build the cache key for a component route, including parameter values.
-fn component_cache_key<T: 'static>(path: &str, params: &RouteParams) -> String {
-    let type_id = std::any::TypeId::of::<T>();
-    let mut pairs: Vec<_> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    pairs.sort();
-    format!("route:{path}:{type_id:?}?{}", pairs.join("&"))
+/// Monotonic unique ID generator for `Route` instances.
+static NEXT_ROUTE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_route_id() -> u64 {
+    NEXT_ROUTE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Build an unambiguous, collision-free cache key for a component route.
+///
+/// Keyed by `(route_id, type_id)` plus length-prefixed sorted parameter pairs
+/// when `params` is `Some`, so sibling routes sharing a relative path (e.g.
+/// `users/settings` and `orgs/settings`) and parameter values containing `=` or
+/// `&` can never collide.
+pub(crate) fn component_cache_key(
+    route_id: u64,
+    type_id: std::any::TypeId,
+    params: Option<&RouteParams>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut key = format!("rid:{route_id}:ty:{type_id:?}");
+    if let Some(params) = params {
+        let mut pairs: Vec<(&str, &str)> = params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        pairs.sort_unstable();
+        key.push('?');
+        for (k, v) in pairs {
+            let _ = write!(key, "{}:{k}={}:{v};", k.len(), v.len());
+        }
+    }
+    key
 }
 
 /// Route metadata key backing [`Route::keep_alive`].
@@ -365,6 +394,12 @@ const KEEP_ALIVE_META: &str = "navigator:keep_alive";
 /// builder methods.
 #[must_use]
 pub struct Route {
+    /// Unique identifier for this route instance.
+    pub(crate) id: u64,
+    /// Type ID of the cached `Entity<T>` when created via `Route::component*`.
+    pub(crate) component_type_id: Option<std::any::TypeId>,
+    /// Whether this component route caches one entity per parameter combination.
+    pub(crate) component_uses_params: bool,
     /// Route configuration
     pub config: RouteConfig,
     /// Builder function to create the view for this route
@@ -415,8 +450,24 @@ impl Route {
     where
         F: Fn(&mut Window, &mut App, &RouteParams) -> AnyElement + Send + Sync + 'static,
     {
-        Self {
-            config: RouteConfig::new(path),
+        Self::try_new(path, builder).unwrap_or_else(|err| panic!("Invalid route path: {err}"))
+    }
+
+    /// Create a route with path validation, returning `Err` instead of panicking
+    /// if `path` is invalid.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` if `path` fails [`validate_route_path`].
+    pub fn try_new<F>(path: impl Into<String>, builder: F) -> Result<Self, String>
+    where
+        F: Fn(&mut Window, &mut App, &RouteParams) -> AnyElement + Send + Sync + 'static,
+    {
+        Ok(Self {
+            id: next_route_id(),
+            component_type_id: None,
+            component_uses_params: false,
+            config: RouteConfig::try_new(path)?,
             builder: Some(Arc::new(builder)),
             children: Vec::new(),
             named_children: HashMap::new(),
@@ -427,7 +478,20 @@ impl Route {
             lifecycle: None,
             #[cfg(feature = "transition")]
             transition: TransitionConfig::default(),
-        }
+        })
+    }
+
+    /// Create a stateless route from a simple view function, returning `Err`
+    /// instead of panicking if `path` is invalid.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` if `path` fails [`validate_route_path`].
+    pub fn try_view(
+        path: impl Into<String>,
+        view: impl Fn() -> AnyElement + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        Self::try_new(path, move |_, _, _| view())
     }
 
     /// Create a stateless route from a simple view function.
@@ -488,14 +552,21 @@ impl Route {
         F: Fn() -> T + Send + Sync + 'static + Clone,
     {
         let path_str = path.into();
-        let key_path = path_str.clone();
+        let route_id = next_route_id();
+        let route_path = path_str.clone();
         let type_id = std::any::TypeId::of::<T>();
 
-        Self::new(path_str, move |window, cx, _| {
-            let key = format!("route:{key_path}:{type_id:?}");
+        let mut route = Self::new(path_str, move |window, cx, _| {
+            let key = component_cache_key(route_id, type_id, None);
             let create_fn = create.clone();
-            get_or_create_cached_component(window, cx, key, |_, _| create_fn())
-        })
+            get_or_create_cached_component(window, cx, route_id, &route_path, key, |_, _| {
+                create_fn()
+            })
+        });
+        route.id = route_id;
+        route.component_type_id = Some(type_id);
+        route.component_uses_params = false;
+        route
     }
 
     /// Create a stateful route whose component is built with access to the
@@ -540,14 +611,26 @@ impl Route {
         F: Fn(&mut Window, &mut Context<'_, T>) -> T + Send + Sync + 'static + Clone,
     {
         let path_str = path.into();
-        let key_path = path_str.clone();
+        let route_id = next_route_id();
+        let route_path = path_str.clone();
         let type_id = std::any::TypeId::of::<T>();
 
-        Self::new(path_str, move |window, cx, _| {
-            let key = format!("route:{key_path}:{type_id:?}");
+        let mut route = Self::new(path_str, move |window, cx, _| {
+            let key = component_cache_key(route_id, type_id, None);
             let create_fn = create.clone();
-            get_or_create_cached_component(window, cx, key, |window, cx| create_fn(window, cx))
-        })
+            get_or_create_cached_component(
+                window,
+                cx,
+                route_id,
+                &route_path,
+                key,
+                |window, cx| create_fn(window, cx),
+            )
+        });
+        route.id = route_id;
+        route.component_type_id = Some(type_id);
+        route.component_uses_params = false;
+        route
     }
 
     /// Create a stateful route with parameters
@@ -589,13 +672,21 @@ impl Route {
         F: Fn(&RouteParams) -> T + Send + Sync + 'static + Clone,
     {
         let path_str = path.into();
-        let key_path = path_str.clone();
+        let route_id = next_route_id();
+        let route_path = path_str.clone();
+        let type_id = std::any::TypeId::of::<T>();
 
-        Self::new(path_str, move |window, cx, params| {
-            let key = component_cache_key::<T>(&key_path, params);
+        let mut route = Self::new(path_str, move |window, cx, params| {
+            let key = component_cache_key(route_id, type_id, Some(params));
             let create_fn = create.clone();
-            get_or_create_cached_component(window, cx, key, |_, _| create_fn(params))
-        })
+            get_or_create_cached_component(window, cx, route_id, &route_path, key, |_, _| {
+                create_fn(params)
+            })
+        });
+        route.id = route_id;
+        route.component_type_id = Some(type_id);
+        route.component_uses_params = true;
+        route
     }
 
     /// Create a stateful route with parameters whose component is built with
@@ -633,15 +724,26 @@ impl Route {
         F: Fn(&RouteParams, &mut Window, &mut Context<'_, T>) -> T + Send + Sync + 'static + Clone,
     {
         let path_str = path.into();
-        let key_path = path_str.clone();
+        let route_id = next_route_id();
+        let route_path = path_str.clone();
+        let type_id = std::any::TypeId::of::<T>();
 
-        Self::new(path_str, move |window, cx, params| {
-            let key = component_cache_key::<T>(&key_path, params);
+        let mut route = Self::new(path_str, move |window, cx, params| {
+            let key = component_cache_key(route_id, type_id, Some(params));
             let create_fn = create.clone();
-            get_or_create_cached_component(window, cx, key, |window, cx| {
-                create_fn(params, window, cx)
-            })
-        })
+            get_or_create_cached_component(
+                window,
+                cx,
+                route_id,
+                &route_path,
+                key,
+                |window, cx| create_fn(params, window, cx),
+            )
+        });
+        route.id = route_id;
+        route.component_type_id = Some(type_id);
+        route.component_uses_params = true;
+        route
     }
 
     /// Add child routes to this route
@@ -977,6 +1079,12 @@ impl Route {
     #[must_use]
     pub fn matches(&self, path: &str) -> Option<RouteMatch> {
         match_path(&self.config.path, path)
+    }
+
+    /// Unique runtime identifier for this route instance.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
     }
 
     /// Build the view for this route

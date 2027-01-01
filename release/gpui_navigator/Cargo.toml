@@ -42,7 +42,7 @@ features = ["derive"]
 optional = true
 
 [features]
-default = ["log", "guard", "middleware", "cache", "transition"]
+default = ["log", "guard", "middleware", "transition"]
 guard = []
 middleware = []
 transition = []

@@ -27,8 +27,6 @@
 //! });
 //! ```
 
-#[cfg(feature = "cache")]
-use crate::cache::{CacheStats, RouteCache};
 use crate::error::{ErrorHandlers, NavigationResult};
 use crate::history::{HistoryEntry, HistoryState};
 use crate::lifecycle::NavigationAction;
@@ -40,9 +38,9 @@ use crate::{
     debug_log, error_log, info_log, trace_log, warn_log, IntoRoute, QueryParams, Route,
     RouteParams, RouterState,
 };
-use gpui::{AnyView, App, BorrowAppContext, Global};
+use gpui::{AnyView, App, BorrowAppContext, Global, Window, WindowId};
 use std::borrow::BorrowMut;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -70,6 +68,7 @@ pub const DEFAULT_COMPONENT_CACHE_CAPACITY: usize = 128;
 /// let request = NavigationRequest::new("/dashboard".to_string());
 /// assert_eq!(request.to, "/dashboard");
 /// ```
+#[derive(Clone)]
 #[must_use]
 pub struct NavigationRequest {
     /// The path we're navigating from (if any)
@@ -129,6 +128,9 @@ impl std::fmt::Debug for NavigationRequest {
 /// (guards -> middleware -> navigation -> middleware).
 #[derive(Clone)]
 pub struct GlobalRouter {
+    /// Owning window when stored inside [`WindowRouters`], or `None` for the
+    /// process-wide `GlobalRouter` singleton.
+    window_id: Option<WindowId>,
     state: RouterState,
     /// Pre-resolved route chain for the current path.
     /// Built once per navigation, consumed by outlets during render.
@@ -136,24 +138,24 @@ pub struct GlobalRouter {
     /// Previous match stack — used for transition exit animations.
     #[cfg(feature = "transition")]
     previous_stack: Option<MatchStack>,
-    #[cfg(feature = "cache")]
-    nested_cache: RouteCache,
-    named_routes: NamedRouteRegistry,
+    /// Cached departing component views snapshotted before `keep_alive(false)`
+    /// eviction, keyed by depth, so exit transitions render the leaving page
+    /// without resurrecting it into `component_cache`.
     #[cfg(feature = "transition")]
-    next_transition: Option<Transition>,
+    previous_exit_views: HashMap<usize, AnyView>,
+    named_routes: NamedRouteRegistry,
+    /// Transition override stored behind interior mutability so `RouterOutlet::render`
+    /// never calls `update_global::<GlobalRouter>` and nested outlets don't steal it.
+    #[cfg(feature = "transition")]
+    transitions: Rc<RefCell<TransitionSlot>>,
     /// Cache for component entities created by `Route::component()`.
-    /// Unlike `window.use_keyed_state()` which is frame-scoped, this cache
-    /// persists across navigations so that component state survives when the
-    /// user navigates away and back.
-    ///
-    /// Capped at `component_cache_capacity` entries; the least recently
-    /// rendered entry is evicted when the limit is reached.
-    component_cache: HashMap<String, CachedComponent>,
-    component_cache_capacity: usize,
-    /// Logical clock for LRU bookkeeping of `component_cache`.
-    cache_clock: Cell<u64>,
+    /// Stored behind interior mutability so `Route::component*` caching during
+    /// `render()` never triggers `update_global::<GlobalRouter>` notifications.
+    component_cache: Rc<RefCell<ComponentCacheStore>>,
     /// Custom error handlers for 404 and navigation errors.
     error_handlers: ErrorHandlers,
+    /// Theme colors used by built-in fallback pages (404, loading, error) and `router_link`.
+    default_page_theme: crate::widgets::DefaultPageTheme,
     /// Navigation waiting on async guards.
     pending: Option<PendingNavigation>,
     /// Id source for pending navigations.
@@ -174,6 +176,22 @@ impl GlobalRouter {
         Self::default()
     }
 
+    /// Create a new router scoped to a specific GPUI window.
+    #[must_use]
+    pub fn new_for_window(window_id: WindowId) -> Self {
+        Self {
+            window_id: Some(window_id),
+            ..Self::default()
+        }
+    }
+
+    /// Return the owning window ID if this router is window-scoped, or `None`
+    /// for the global singleton router.
+    #[must_use]
+    pub const fn window_id(&self) -> Option<WindowId> {
+        self.window_id
+    }
+
     /// Get the pre-resolved match stack for the current path.
     ///
     /// Outlets call this during render to find their route by depth index.
@@ -188,6 +206,13 @@ impl GlobalRouter {
     #[must_use]
     pub const fn previous_stack(&self) -> Option<&MatchStack> {
         self.previous_stack.as_ref()
+    }
+
+    /// Snapshotted departing component view at `depth`, if any.
+    #[cfg(feature = "transition")]
+    #[must_use]
+    pub(crate) fn previous_exit_view(&self, depth: usize) -> Option<AnyView> {
+        self.previous_exit_views.get(&depth).cloned()
     }
 
     /// Re-resolve the match stack after routes change.
@@ -205,8 +230,6 @@ impl GlobalRouter {
         warn_shadowed(self.state.routes(), &route);
         self.register_names(&route, "");
         self.state.add_route(route);
-        #[cfg(feature = "cache")]
-        self.nested_cache.clear();
         // Re-resolve match stack after adding routes
         self.re_resolve();
     }
@@ -306,11 +329,10 @@ impl GlobalRouter {
             return false;
         }
         self.cancel_pending();
-        #[cfg(feature = "cache")]
-        self.nested_cache.clear();
         #[cfg(feature = "transition")]
         {
             self.previous_stack = None;
+            self.previous_exit_views.clear();
         }
         self.re_resolve();
         true
@@ -334,15 +356,29 @@ impl GlobalRouter {
     /// 7. `on_enter` on every level being entered (root first); a deny rolls
     ///    the navigation back
     /// 8. `after_navigation` middleware of the target levels
-    #[allow(clippy::too_many_lines)]
     fn navigate_with_pipeline(
         &mut self,
         intent: NavIntent,
         cx: &App,
         redirect_depth: usize,
     ) -> NavigationResult {
+        let mut already_exited = Vec::new();
+        self.navigate_with_pipeline_inner(intent, cx, redirect_depth, &mut already_exited)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn navigate_with_pipeline_inner(
+        &mut self,
+        intent: NavIntent,
+        cx: &App,
+        redirect_depth: usize,
+        already_exited: &mut Vec<Arc<Route>>,
+    ) -> NavigationResult {
         let path = intent.path.clone();
         if redirect_depth >= MAX_REDIRECT_DEPTH {
+            #[cfg(feature = "transition")]
+            self.clear_pending_transition();
+            reenter_exited(already_exited, cx, self.current_path(), &path);
             error_log!(
                 "Redirect loop detected (depth {}) navigating to '{}'",
                 redirect_depth,
@@ -374,6 +410,9 @@ impl GlobalRouter {
             match Self::run_guards(&target_stack, cx, &request) {
                 NavigationAction::Continue => {}
                 NavigationAction::Deny { reason } => {
+                    #[cfg(feature = "transition")]
+                    self.clear_pending_transition();
+                    reenter_exited(already_exited, cx, &from, &path);
                     warn_log!("Navigation to '{}' blocked: {}", path, reason);
                     return NavigationResult::Blocked {
                         reason,
@@ -387,30 +426,29 @@ impl GlobalRouter {
                         to,
                         reason
                     );
-                    return self.navigate_with_pipeline(
+                    return self.navigate_with_pipeline_inner(
                         intent.redirect(to),
                         cx,
                         redirect_depth + 1,
+                        already_exited,
                     );
                 }
             }
 
             if !intent.resumed {
-                let futures = Self::collect_async_guards(&target_stack, cx, &request);
-                if !futures.is_empty() {
+                if let Some(work) = Self::start_first_async_guard(&target_stack, cx, &request) {
                     debug_log!(
-                        "Navigation to '{}' waits on {} async guard(s)",
+                        "Navigation to '{}' waits on async guard(s) ({} remaining after first)",
                         path,
-                        futures.len()
+                        work.remaining_guards.len()
                     );
                     self.nav_seq += 1;
                     self.pending = Some(PendingNavigation {
                         id: self.nav_seq,
                         intent,
                         redirect_depth,
-                        future: Rc::new(RefCell::new(Some(crate::guards::sequence_guard_futures(
-                            futures,
-                        )))),
+                        work: Rc::new(RefCell::new(Some(work))),
+                        task: Rc::new(RefCell::new(None)),
                     });
                     return NavigationResult::Pending { path };
                 }
@@ -424,6 +462,9 @@ impl GlobalRouter {
         match self.run_lifecycle_can_deactivate(common, cx) {
             NavigationAction::Continue => {}
             NavigationAction::Deny { reason } => {
+                #[cfg(feature = "transition")]
+                self.clear_pending_transition();
+                reenter_exited(already_exited, cx, &from, &path);
                 warn_log!(
                     "Lifecycle can_deactivate blocked leaving '{}': {}",
                     from,
@@ -435,60 +476,166 @@ impl GlobalRouter {
                 };
             }
             NavigationAction::Redirect { to, .. } => {
-                return self.navigate_with_pipeline(intent.redirect(to), cx, redirect_depth + 1);
+                return self.navigate_with_pipeline_inner(
+                    intent.redirect(to),
+                    cx,
+                    redirect_depth + 1,
+                    already_exited,
+                );
             }
         }
 
-        // Step 3: Run on_exit on the levels being left (leaf first)
-        if let NavigationAction::Deny { reason } = self.run_lifecycle_on_exit(common, cx) {
-            warn_log!("Lifecycle on_exit blocked leaving '{}': {}", from, reason);
-            return NavigationResult::Blocked {
-                reason,
-                redirect: None,
-            };
+        // Step 3: Run on_exit on the levels being left (leaf first), skipping any
+        // route already exited earlier in this redirect chain.
+        let mut exit_action = NavigationAction::Continue;
+        for entry in self.match_stack.entries()[common..].iter().rev() {
+            if already_exited.iter().any(|r| r.id() == entry.route.id()) {
+                continue;
+            }
+            if let Some(ref lifecycle) = entry.route.lifecycle {
+                let action = lifecycle.on_exit(cx);
+                match action {
+                    NavigationAction::Continue => already_exited.push(Arc::clone(&entry.route)),
+                    NavigationAction::Redirect { .. } => {
+                        already_exited.push(Arc::clone(&entry.route));
+                        exit_action = action;
+                        break;
+                    }
+                    other => {
+                        exit_action = other;
+                        break;
+                    }
+                }
+            }
         }
-
-        // Step 4: Run before middleware
-        #[cfg(feature = "middleware")]
-        Self::run_middleware_before(&target_stack, cx, &request);
-
-        // Snapshot for rollback, only when an on_enter hook could deny
-        let entering_has_hooks = target_stack.entries()[common..]
-            .iter()
-            .any(|entry| entry.route.lifecycle.is_some());
-        let snapshot = entering_has_hooks.then(|| self.snapshot());
-
-        let release_after = self.departing_non_keep_alive(common);
-
-        // Step 5: Perform actual navigation + swap in the resolved match stack
-        let event = match self.perform_navigation(&intent, target_stack) {
-            Ok(event) => event,
-            Err(result) => return result,
-        };
-
-        // Step 6: Run on_enter on the levels being entered (root first)
-        match self.run_lifecycle_on_enter(common, cx, &request) {
+        match exit_action {
             NavigationAction::Continue => {}
             NavigationAction::Deny { reason } => {
-                warn_log!(
-                    "Lifecycle on_enter denied entry to '{}': {}",
-                    event.to,
-                    reason
-                );
-                if let Some(snapshot) = snapshot {
-                    self.restore(snapshot);
-                }
+                #[cfg(feature = "transition")]
+                self.clear_pending_transition();
+                reenter_exited(already_exited, cx, &from, &path);
+                warn_log!("Lifecycle on_exit blocked leaving '{}': {}", from, reason);
                 return NavigationResult::Blocked {
                     reason,
                     redirect: None,
                 };
             }
             NavigationAction::Redirect { to, .. } => {
-                return self.navigate_with_pipeline(
-                    NavIntent::new(to, NavigateOp::Replace),
+                return self.navigate_with_pipeline_inner(
+                    intent.redirect(to),
                     cx,
                     redirect_depth + 1,
+                    already_exited,
                 );
+            }
+        }
+
+        // Step 4: Run before middleware
+        #[cfg(feature = "middleware")]
+        Self::run_middleware_before(&target_stack, cx, &request);
+
+        // Record a lightweight undo delta only when an entering route has a real on_enter hook
+        // (skips rollback bookkeeping for `can_leave`-only routes).
+        let entering_has_enter_hooks = target_stack.entries()[common..]
+            .iter()
+            .any(|entry| {
+                entry
+                    .route
+                    .lifecycle
+                    .as_ref()
+                    .is_some_and(|l| l.has_enter_hook())
+            });
+
+        let release_after = self.departing_non_keep_alive(common);
+
+        // Step 5: Perform actual navigation + swap in the resolved match stack
+        let (event, rollback) = match self.perform_navigation_undoable(
+            &intent,
+            target_stack.clone(),
+            entering_has_enter_hooks,
+        ) {
+            Ok(ok) => ok,
+            Err(result) => {
+                #[cfg(feature = "middleware")]
+                Self::run_middleware_after(&target_stack, cx, &request);
+                #[cfg(feature = "transition")]
+                self.clear_pending_transition();
+                reenter_exited(already_exited, cx, &from, &path);
+                return result;
+            }
+        };
+
+        // Step 6: Run on_enter on the levels being entered (root first)
+        let mut entered_routes: Vec<Arc<Route>> = Vec::new();
+        let mut enter_action = NavigationAction::Continue;
+        for entry in &self.match_stack.entries()[common..] {
+            if let Some(ref lifecycle) = entry.route.lifecycle {
+                let action = lifecycle.on_enter(cx, &request);
+                match action {
+                    NavigationAction::Continue => entered_routes.push(Arc::clone(&entry.route)),
+                    other => {
+                        enter_action = other;
+                        break;
+                    }
+                }
+            }
+        }
+        match enter_action {
+            NavigationAction::Continue => {}
+            NavigationAction::Deny { reason } => {
+                #[cfg(feature = "transition")]
+                self.clear_pending_transition();
+                warn_log!(
+                    "Lifecycle on_enter denied entry to '{}': {}",
+                    event.to,
+                    reason
+                );
+                for route in entered_routes.iter().rev() {
+                    if let Some(ref lifecycle) = route.lifecycle {
+                        let _ = lifecycle.on_exit(cx);
+                    }
+                }
+                if let Some(rollback) = rollback {
+                    self.apply_rollback(rollback);
+                }
+                reenter_exited(already_exited, cx, &from, &event.to);
+                #[cfg(feature = "middleware")]
+                Self::run_middleware_after(&target_stack, cx, &request);
+                return NavigationResult::Blocked {
+                    reason,
+                    redirect: None,
+                };
+            }
+            NavigationAction::Redirect { to, .. } => {
+                for route in entered_routes.iter().rev() {
+                    if let Some(ref lifecycle) = route.lifecycle {
+                        let _ = lifecycle.on_exit(cx);
+                    }
+                }
+                if let Some(rollback) = rollback {
+                    self.apply_rollback(rollback);
+                }
+                #[cfg(feature = "middleware")]
+                Self::run_middleware_after(&target_stack, cx, &request);
+                return self.navigate_with_pipeline_inner(
+                    intent.redirect(to),
+                    cx,
+                    redirect_depth + 1,
+                    already_exited,
+                );
+            }
+        }
+
+        // If a redirect landed back on routes that exited earlier in this chain, re-enter them.
+        let kept_ids: Vec<u64> = self.match_stack.entries()[..common]
+            .iter()
+            .map(|e| e.route.id())
+            .collect();
+        for route in already_exited.iter().rev() {
+            if kept_ids.contains(&route.id()) {
+                if let Some(ref lifecycle) = route.lifecycle {
+                    let _ = lifecycle.on_enter(cx, &request);
+                }
             }
         }
 
@@ -496,14 +643,7 @@ impl GlobalRouter {
         #[cfg(feature = "middleware")]
         Self::run_middleware_after(&self.match_stack, cx, &request);
 
-        for route_path in release_after {
-            let dropped = self.evict_components(&route_path);
-            if dropped > 0 {
-                debug_log!("Released {} component(s) of '{}'", dropped, route_path);
-            }
-        }
-        self.change_seq += 1;
-        self.last_change = Some(event.clone());
+        self.finalize_navigation(release_after, event.clone());
 
         info_log!(
             "Navigation complete: '{}' (stack depth: {})",
@@ -513,66 +653,124 @@ impl GlobalRouter {
         NavigationResult::Success { path: event.to }
     }
 
+    fn finalize_navigation(
+        &mut self,
+        release_after: Vec<(u64, String)>,
+        event: crate::RouteChangeEvent,
+    ) {
+        for (route_id, route_path) in release_after {
+            let dropped = self.evict_route_components(route_id);
+            if dropped > 0 {
+                debug_log!(
+                    "Released {} component(s) of '{}' (id={})",
+                    dropped,
+                    route_path,
+                    route_id
+                );
+            }
+        }
+        self.change_seq += 1;
+        #[cfg(feature = "transition")]
+        self.promote_pending_transition(self.change_seq);
+        self.last_change = Some(event);
+    }
+
     // ========================================================================
     // Navigation execution
     // ========================================================================
 
-    /// Perform the actual history mutation, cache clear, and match stack swap.
-    ///
-    /// Returns `Ok(RouteChangeEvent)` on success, `Err(NavigationResult)` if the
-    /// history operation fails unexpectedly.
-    fn perform_navigation(
+    /// Perform the actual history mutation, cache clear, and match stack swap,
+    /// returning a lightweight rollback delta when `record_rollback` is true.
+    fn perform_navigation_undoable(
         &mut self,
         intent: &NavIntent,
         target_stack: MatchStack,
-    ) -> Result<crate::RouteChangeEvent, NavigationResult> {
-        #[cfg(feature = "cache")]
-        self.nested_cache.clear();
+        record_rollback: bool,
+    ) -> Result<(crate::RouteChangeEvent, Option<NavigationRollback>), NavigationResult> {
+        #[cfg(feature = "transition")]
+        let old_previous_stack = if record_rollback {
+            self.previous_stack.clone()
+        } else {
+            None
+        };
+        #[cfg(feature = "transition")]
+        let old_previous_exit_views = if record_rollback {
+            self.previous_exit_views.clone()
+        } else {
+            HashMap::new()
+        };
+
+        let path = intent.path.clone();
+        let (event, history_undo) = if record_rollback {
+            let (ev, undo) = match intent.op {
+                NavigateOp::Push => self.state.push_undoable(path, intent.state.clone()),
+                NavigateOp::Replace => self.state.replace_undoable(path, intent.state.clone()),
+                NavigateOp::Back => self.state.back_undoable().ok_or_else(|| {
+                    error_log!("back() returned None after peek succeeded");
+                    NavigationResult::Error(crate::error::NavigationError::NavigationFailed {
+                        message: "History back failed unexpectedly".into(),
+                    })
+                })?,
+                NavigateOp::Forward => self.state.forward_undoable().ok_or_else(|| {
+                    error_log!("forward() returned None after peek succeeded");
+                    NavigationResult::Error(crate::error::NavigationError::NavigationFailed {
+                        message: "History forward failed unexpectedly".into(),
+                    })
+                })?,
+            };
+            (ev, Some(undo))
+        } else {
+            let ev = match (intent.op, intent.state.clone()) {
+                (NavigateOp::Push, None) => self.state.push(path),
+                (NavigateOp::Push, Some(state)) => self.state.push_with_state(path, state),
+                (NavigateOp::Replace, None) => self.state.replace(path),
+                (NavigateOp::Replace, Some(state)) => self.state.replace_with_state(path, state),
+                (NavigateOp::Back, _) => self.state.back().ok_or_else(|| {
+                    error_log!("back() returned None after peek succeeded");
+                    NavigationResult::Error(crate::error::NavigationError::NavigationFailed {
+                        message: "History back failed unexpectedly".into(),
+                    })
+                })?,
+                (NavigateOp::Forward, _) => self.state.forward().ok_or_else(|| {
+                    error_log!("forward() returned None after peek succeeded");
+                    NavigationResult::Error(crate::error::NavigationError::NavigationFailed {
+                        message: "History forward failed unexpectedly".into(),
+                    })
+                })?,
+            };
+            (ev, None)
+        };
 
         #[cfg(feature = "transition")]
         {
+            self.previous_exit_views.clear();
+            for entry in self.match_stack.entries() {
+                if let Some(view) = self.page_view(entry) {
+                    self.previous_exit_views.insert(entry.depth, view);
+                }
+            }
             self.previous_stack = Some(self.match_stack.clone());
         }
 
-        let path = intent.path.clone();
-        let event = match (intent.op, intent.state.clone()) {
-            (NavigateOp::Push, None) => self.state.push(path),
-            (NavigateOp::Push, Some(state)) => self.state.push_with_state(path, state),
-            (NavigateOp::Replace, None) => self.state.replace(path),
-            (NavigateOp::Replace, Some(state)) => self.state.replace_with_state(path, state),
-            (NavigateOp::Back, _) => self.state.back().ok_or_else(|| {
-                error_log!("back() returned None after peek succeeded");
-                NavigationResult::Error(crate::error::NavigationError::NavigationFailed {
-                    message: "History back failed unexpectedly".into(),
-                })
-            })?,
-            (NavigateOp::Forward, _) => self.state.forward().ok_or_else(|| {
-                error_log!("forward() returned None after peek succeeded");
-                NavigationResult::Error(crate::error::NavigationError::NavigationFailed {
-                    message: "History forward failed unexpectedly".into(),
-                })
-            })?,
-        };
-
-        self.match_stack = target_stack;
-        Ok(event)
-    }
-
-    fn snapshot(&self) -> RouterSnapshot {
-        RouterSnapshot {
-            state: self.state.clone(),
-            match_stack: self.match_stack.clone(),
+        let old_match_stack = std::mem::replace(&mut self.match_stack, target_stack);
+        let rollback = history_undo.map(|history| NavigationRollback {
+            history,
+            match_stack: old_match_stack,
             #[cfg(feature = "transition")]
-            previous_stack: self.previous_stack.clone(),
-        }
+            previous_stack: old_previous_stack,
+            #[cfg(feature = "transition")]
+            previous_exit_views: old_previous_exit_views,
+        });
+        Ok((event, rollback))
     }
 
-    fn restore(&mut self, snapshot: RouterSnapshot) {
-        self.state = snapshot.state;
-        self.match_stack = snapshot.match_stack;
+    fn apply_rollback(&mut self, rollback: NavigationRollback) {
+        self.state.apply_undo(rollback.history);
+        self.match_stack = rollback.match_stack;
         #[cfg(feature = "transition")]
         {
-            self.previous_stack = snapshot.previous_stack;
+            self.previous_stack = rollback.previous_stack;
+            self.previous_exit_views = rollback.previous_exit_views;
         }
     }
 
@@ -580,29 +778,63 @@ impl GlobalRouter {
     // Async guards
     // ========================================================================
 
-    /// Collect the async parts of the target levels' guards (highest priority first).
+    /// Return all guards across `target_stack` sorted parent-before-child by
+    /// `(depth, Reverse(priority))`, so parent guards (such as an `AuthGuard`
+    /// on `/dashboard`) always run before child guards regardless of child priority.
     #[cfg(feature = "guard")]
-    fn collect_async_guards(
-        target_stack: &MatchStack,
-        cx: &App,
-        request: &NavigationRequest,
-    ) -> Vec<crate::guards::GuardFuture> {
-        let mut guards: Vec<&dyn crate::guards::RouteGuard> = target_stack
+    fn ordered_guards(target_stack: &MatchStack) -> Vec<(Arc<Route>, usize)> {
+        let mut guards: Vec<(usize, std::cmp::Reverse<i32>, Arc<Route>, usize)> = target_stack
             .entries()
             .iter()
-            .flat_map(|entry| entry.route.guards.iter().map(AsRef::as_ref))
+            .flat_map(|entry| {
+                entry.route.guards.iter().enumerate().map(move |(idx, guard)| {
+                    (
+                        entry.depth,
+                        std::cmp::Reverse(guard.priority()),
+                        Arc::clone(&entry.route),
+                        idx,
+                    )
+                })
+            })
             .collect();
-        guards.sort_by_key(|guard| std::cmp::Reverse(guard.priority()));
+        guards.sort_by_key(|(depth, priority, _, _)| (*depth, *priority));
         guards
             .into_iter()
-            .filter_map(|guard| guard.check_async(cx, request))
+            .map(|(_, _, route, idx)| (route, idx))
             .collect()
     }
 
-    /// Drop a navigation that is waiting on async guards.
+    /// Lazily start only the first async guard in `(depth, Reverse(priority))`
+    /// order; remaining guards are only invoked after prior futures return
+    /// `Continue`.
+    #[cfg(feature = "guard")]
+    fn start_first_async_guard(
+        target_stack: &MatchStack,
+        cx: &App,
+        request: &NavigationRequest,
+    ) -> Option<PendingAsyncWork> {
+        let ordered = Self::ordered_guards(target_stack);
+        let mut iter = ordered.into_iter();
+        while let Some((route, idx)) = iter.next() {
+            if let Some(first_future) = route.guards[idx].check_async(cx, request) {
+                return Some(PendingAsyncWork {
+                    first_future,
+                    remaining_guards: iter.collect(),
+                    request: request.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    /// Drop a navigation that is waiting on async guards, immediately cancelling
+    /// its spawned `gpui::Task<()>` and dropping any in-flight future.
     fn cancel_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
             debug_log!("Cancelling pending navigation to '{}'", pending.intent.path);
+            let _ = RefCell::borrow_mut(&pending.task).take();
+            #[cfg(feature = "guard")]
+            let _ = RefCell::borrow_mut(&pending.work).take();
         }
     }
 
@@ -618,51 +850,21 @@ impl GlobalRouter {
         self.pending.is_some()
     }
 
-    /// Take the future of the pending navigation, to be driven by the caller.
-    fn take_pending_future(&self) -> Option<(u64, crate::guards::GuardFuture)> {
+    /// Take the lazy async guard work of the pending navigation to be driven by the caller.
+    #[cfg(feature = "guard")]
+    fn take_pending_work(&self) -> Option<(u64, PendingAsyncWork)> {
         let pending = self.pending.as_ref()?;
-        let future = RefCell::borrow_mut(&pending.future).take()?;
-        Some((pending.id, future))
+        let work = RefCell::borrow_mut(&pending.work).take()?;
+        Some((pending.id, work))
     }
 
-    /// Continue a pending navigation once its async guards resolved.
-    ///
-    /// Returns `None` if the navigation was superseded in the meantime.
-    fn resume_pending(
-        &mut self,
-        id: u64,
-        action: NavigationAction,
-        cx: &App,
-    ) -> Option<NavigationResult> {
-        if self.pending.as_ref().is_none_or(|p| p.id != id) {
-            debug_log!("Async guard result for superseded navigation ignored");
-            return None;
+    /// Attach the spawned `gpui::Task<()>` to the pending navigation so
+    /// [`cancel_pending`](Self::cancel_pending) cancels it immediately on drop.
+    #[cfg(feature = "guard")]
+    fn attach_pending_task(&self, id: u64, task: gpui::Task<()>) {
+        if let Some(pending) = self.pending.as_ref().filter(|p| p.id == id) {
+            *RefCell::borrow_mut(&pending.task) = Some(task);
         }
-        let pending = self.pending.take()?;
-        let result = match action {
-            NavigationAction::Continue => {
-                let mut intent = pending.intent;
-                intent.resumed = true;
-                self.navigate_with_pipeline(intent, cx, pending.redirect_depth)
-            }
-            NavigationAction::Deny { reason } => {
-                warn_log!(
-                    "Async guard blocked navigation to '{}': {}",
-                    pending.intent.path,
-                    reason
-                );
-                NavigationResult::Blocked {
-                    reason,
-                    redirect: None,
-                }
-            }
-            NavigationAction::Redirect { to, .. } => self.navigate_with_pipeline(
-                pending.intent.redirect(to),
-                cx,
-                pending.redirect_depth + 1,
-            ),
-        };
-        Some(result)
     }
 
     // ========================================================================
@@ -674,38 +876,7 @@ impl GlobalRouter {
         for entry in self.match_stack.entries()[common..].iter().rev() {
             if let Some(ref lifecycle) = entry.route.lifecycle {
                 let page = self.page_view(entry);
-                let action = lifecycle.can_deactivate_page(cx, page);
-                if !matches!(action, NavigationAction::Continue) {
-                    return action;
-                }
-            }
-        }
-        NavigationAction::Continue
-    }
-
-    /// Run `on_exit` on every level being left, leaf first.
-    fn run_lifecycle_on_exit(&self, common: usize, cx: &App) -> NavigationAction {
-        for entry in self.match_stack.entries()[common..].iter().rev() {
-            if let Some(ref lifecycle) = entry.route.lifecycle {
-                let action = lifecycle.on_exit(cx);
-                if !matches!(action, NavigationAction::Continue) {
-                    return action;
-                }
-            }
-        }
-        NavigationAction::Continue
-    }
-
-    /// Run `on_enter` on every level being entered, root first.
-    fn run_lifecycle_on_enter(
-        &self,
-        common: usize,
-        cx: &App,
-        request: &NavigationRequest,
-    ) -> NavigationAction {
-        for entry in &self.match_stack.entries()[common..] {
-            if let Some(ref lifecycle) = entry.route.lifecycle {
-                let action = lifecycle.on_enter(cx, request);
+                let action = lifecycle.can_deactivate_page(cx, page.as_ref());
                 if !matches!(action, NavigationAction::Continue) {
                     return action;
                 }
@@ -716,29 +887,37 @@ impl GlobalRouter {
 
     /// Collect and run guards for the target path.
     ///
-    /// Guards are taken from every level of the target's match stack, so a
-    /// guard on a parent route also protects its children (e.g. an `AuthGuard`
-    /// on `/dashboard` also guards `/dashboard/settings`), and only routes that
-    /// actually match contribute guards.
+    /// Guards are taken from every level of the target's match stack and sorted
+    /// by `(depth, Reverse(priority))` so parent guards (e.g. an `AuthGuard` on
+    /// `/dashboard`) always run before child guards regardless of child priority.
     #[cfg(feature = "guard")]
     fn run_guards(
         target_stack: &MatchStack,
         cx: &App,
         request: &NavigationRequest,
     ) -> NavigationAction {
-        let mut guards: Vec<&dyn crate::guards::RouteGuard> = target_stack
-            .entries()
-            .iter()
-            .flat_map(|entry| entry.route.guards.iter().map(AsRef::as_ref))
-            .collect();
+        let mut guards: Vec<(usize, std::cmp::Reverse<i32>, &dyn crate::guards::RouteGuard)> =
+            target_stack
+                .entries()
+                .iter()
+                .flat_map(|entry| {
+                    entry.route.guards.iter().map(move |guard| {
+                        (
+                            entry.depth,
+                            std::cmp::Reverse(guard.priority()),
+                            guard.as_ref(),
+                        )
+                    })
+                })
+                .collect();
 
-        // Sort by priority (higher first)
-        guards.sort_by_key(|guard| std::cmp::Reverse(guard.priority()));
+        // Sort parent-before-child, then highest priority first within each level.
+        guards.sort_by_key(|(depth, priority, _)| (*depth, *priority));
 
         debug_log!("Collected {} guards for '{}'", guards.len(), request.to);
 
         // Check each guard — first non-Continue result wins
-        for guard in guards {
+        for (_, _, guard) in guards {
             let result = guard.check(cx, request);
             trace_log!(
                 "Guard '{}' (priority {}) → {:?}",
@@ -902,19 +1081,6 @@ impl GlobalRouter {
         &self.state
     }
 
-    /// Get nested route cache (mutable).
-    #[cfg(feature = "cache")]
-    pub const fn nested_cache_mut(&mut self) -> &mut RouteCache {
-        &mut self.nested_cache
-    }
-
-    /// Get nested route cache statistics.
-    #[cfg(feature = "cache")]
-    #[must_use]
-    pub const fn cache_stats(&self) -> &CacheStats {
-        self.nested_cache.stats()
-    }
-
     // ========================================================================
     // Error handlers
     // ========================================================================
@@ -929,112 +1095,109 @@ impl GlobalRouter {
         &self.error_handlers
     }
 
+    /// Set the theme colors used by built-in fallback pages (404, loading, error).
+    pub const fn set_default_page_theme(&mut self, theme: crate::widgets::DefaultPageTheme) {
+        self.default_page_theme = theme;
+    }
+
+    /// Get the current theme colors used by built-in fallback pages.
+    #[must_use]
+    pub const fn default_page_theme(&self) -> crate::widgets::DefaultPageTheme {
+        self.default_page_theme
+    }
+
     // ========================================================================
     // Component cache
     // ========================================================================
 
-    /// Get a cached component view by key, marking it as recently used.
+    /// Get a cached component view by key, marking it as recently used in O(1).
     #[must_use]
-    pub fn get_cached_component(&self, key: &str) -> Option<&AnyView> {
-        let cached = self.component_cache.get(key)?;
-        cached.last_used.set(self.tick());
-        Some(&cached.view)
+    pub fn get_cached_component(&self, key: &str) -> Option<AnyView> {
+        RefCell::borrow_mut(&self.component_cache).get(self.window_id, key)
+    }
+
+    /// Get a cached component view scoped to `window_id`, marking it as
+    /// recently used in O(1). Prevents sharing window-bound entities across windows.
+    #[must_use]
+    pub(crate) fn get_cached_component_for_window(
+        &self,
+        window_id: WindowId,
+        key: &str,
+    ) -> Option<AnyView> {
+        RefCell::borrow_mut(&self.component_cache).get(Some(window_id), key)
     }
 
     /// Store a component view in the cache, evicting the least recently used
-    /// entry if the cache is full.
+    /// entry in O(1) if the cache is full.
     pub fn cache_component(&mut self, key: String, view: AnyView) {
-        if !self.component_cache.contains_key(&key) {
-            while self.component_cache.len() >= self.component_cache_capacity.max(1) {
-                let Some(oldest) = self
-                    .component_cache
-                    .iter()
-                    .min_by_key(|(_, cached)| cached.last_used.get())
-                    .map(|(key, _)| key.clone())
-                else {
-                    break;
-                };
-                trace_log!("Evicting cached component '{}'", oldest);
-                self.component_cache.remove(&oldest);
-            }
-        }
-        let last_used = Cell::new(self.tick());
-        self.component_cache
-            .insert(key, CachedComponent { view, last_used });
+        RefCell::borrow_mut(&self.component_cache).insert(self.window_id, None, None, key, view);
+    }
+
+    /// Store a component view owned by a specific `Route` instance and window
+    /// via interior mutability so `render()` never triggers `update_global`.
+    pub(crate) fn cache_route_component_for_window(
+        &self,
+        window_id: WindowId,
+        route_id: u64,
+        route_path: &str,
+        key: String,
+        view: AnyView,
+    ) {
+        RefCell::borrow_mut(&self.component_cache).insert(
+            Some(window_id),
+            Some(route_id),
+            Some(route_path.to_string()),
+            key,
+            view,
+        );
     }
 
     /// Set how many component views are kept alive (default
     /// [`DEFAULT_COMPONENT_CACHE_CAPACITY`]). Shrinking evicts the least
-    /// recently used views right away.
+    /// recently used views right away in O(1) per entry.
     pub fn set_component_cache_capacity(&mut self, capacity: usize) {
-        self.component_cache_capacity = capacity.max(1);
-        while self.component_cache.len() > self.component_cache_capacity {
-            let Some(oldest) = self
-                .component_cache
-                .iter()
-                .min_by_key(|(_, cached)| cached.last_used.get())
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            self.component_cache.remove(&oldest);
-        }
+        RefCell::borrow_mut(&self.component_cache).set_capacity(capacity);
     }
 
     /// Number of cached component views.
     #[must_use]
     pub fn component_cache_len(&self) -> usize {
-        self.component_cache.len()
+        RefCell::borrow(&self.component_cache).len()
+    }
+
+    /// Drop the cached component views belonging to the exact route instance `route_id`.
+    pub(crate) fn evict_route_components(&mut self, route_id: u64) -> usize {
+        RefCell::borrow_mut(&self.component_cache).evict_route(route_id)
     }
 
     /// Drop the cached component views of the route registered at `route_path`
     /// (for example `"/users/:id"` or a child path like `"settings"`), so the
     /// next visit builds a fresh page. Returns how many views were dropped.
     pub fn evict_components(&mut self, route_path: &str) -> usize {
-        let prefix = component_key_prefix(route_path);
-        let before = self.component_cache.len();
-        self.component_cache
-            .retain(|key, _| !key.starts_with(&prefix));
-        before - self.component_cache.len()
+        RefCell::borrow_mut(&self.component_cache).evict_by_path(route_path)
     }
 
     /// Drop every cached component view.
     pub fn clear_component_cache(&mut self) {
-        self.component_cache.clear();
+        RefCell::borrow_mut(&self.component_cache).clear();
     }
 
-    fn tick(&self) -> u64 {
-        let next = self.cache_clock.get() + 1;
-        self.cache_clock.set(next);
-        next
+    /// The cached page view rendered for a match-stack entry, looked up by
+    /// exact `(window_id, route_id, component_type_id, params)`.
+    fn page_view(&self, entry: &crate::resolve::MatchEntry) -> Option<AnyView> {
+        let type_id = entry.route.component_type_id?;
+        let params = entry.route.component_uses_params.then_some(&entry.params);
+        let key = crate::route::component_cache_key(entry.route.id(), type_id, params);
+        RefCell::borrow(&self.component_cache).peek_for_window(self.window_id, &key)
     }
 
-    /// The cached page view rendered for a match-stack entry, if any.
-    fn page_view(&self, entry: &crate::resolve::MatchEntry) -> Option<&AnyView> {
-        let prefix = component_key_prefix(&entry.route.config.path);
-        let mut pairs: Vec<_> = entry
-            .params
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        pairs.sort();
-        let with_params = format!("?{}", pairs.join("&"));
-        self.component_cache.iter().find_map(|(key, cached)| {
-            let rest = key.strip_prefix(&prefix)?;
-            // `route:{path}:{TypeId}` or `route:{path}:{TypeId}?{params}`
-            rest.find('?').map_or(Some(&cached.view), |pos| {
-                (rest[pos..] == with_params).then_some(&cached.view)
-            })
-        })
-    }
-
-    /// Route paths of the levels being left that opted out of caching with
-    /// [`Route::keep_alive(false)`](crate::Route::keep_alive).
-    fn departing_non_keep_alive(&self, common: usize) -> Vec<String> {
+    /// Route IDs and paths of the levels being left that opted out of caching
+    /// with [`Route::keep_alive(false)`](crate::Route::keep_alive).
+    fn departing_non_keep_alive(&self, common: usize) -> Vec<(u64, String)> {
         self.match_stack.entries()[common..]
             .iter()
             .filter(|entry| !entry.route.is_keep_alive())
-            .map(|entry| entry.route.config.path.clone())
+            .map(|entry| (entry.route.id(), entry.route.config.path.clone()))
             .collect()
     }
 
@@ -1060,14 +1223,49 @@ impl GlobalRouter {
 
     /// Set transition for the next navigation.
     #[cfg(feature = "transition")]
-    pub const fn set_next_transition(&mut self, transition: Transition) {
-        self.next_transition = Some(transition);
+    pub fn set_next_transition(&mut self, transition: Transition) {
+        RefCell::borrow_mut(&self.transitions).pending = Some(transition);
     }
 
-    /// Get and consume the next transition override.
+    /// Set transition for the next navigation without notifying `GlobalRouter`
+    /// observers ahead of the navigation itself.
     #[cfg(feature = "transition")]
-    pub const fn take_next_transition(&mut self) -> Option<Transition> {
-        self.next_transition.take()
+    fn set_pending_transition(&self, transition: Transition) {
+        RefCell::borrow_mut(&self.transitions).pending = Some(transition);
+    }
+
+    /// Clear any unconsumed pending transition (e.g. when a navigation is blocked).
+    #[cfg(feature = "transition")]
+    fn clear_pending_transition(&self) {
+        RefCell::borrow_mut(&self.transitions).pending = None;
+    }
+
+    /// Promote the pending one-shot transition onto the completed `change_seq`.
+    #[cfg(feature = "transition")]
+    fn promote_pending_transition(&self, change_seq: u64) {
+        let mut slot = RefCell::borrow_mut(&self.transitions);
+        slot.active_for_change = slot.pending.take().map(|t| (change_seq, t));
+    }
+
+    /// Read the one-shot transition override for the most recently completed
+    /// navigation, without mutating `GlobalRouter` or stealing it from sibling
+    /// or nested outlets.
+    #[cfg(feature = "transition")]
+    #[must_use]
+    pub(crate) fn active_transition_override(&self) -> Option<Transition> {
+        let slot = RefCell::borrow(&self.transitions);
+        if let Some((seq, ref transition)) = slot.active_for_change {
+            if seq == self.change_seq {
+                return Some(transition.clone());
+            }
+        }
+        None
+    }
+
+    /// Get and consume the pending next transition override.
+    #[cfg(feature = "transition")]
+    pub fn take_next_transition(&mut self) -> Option<Transition> {
+        RefCell::borrow_mut(&self.transitions).pending.take()
     }
 
     /// Mirror slide transitions when navigating back (default `true`), so a
@@ -1088,17 +1286,19 @@ impl GlobalRouter {
                 .is_some_and(|event| event.direction == crate::NavigationDirection::Back)
     }
 
-    /// Check if there's a transition override set.
+    /// Check if there's a transition override set for the next navigation.
     #[cfg(feature = "transition")]
     #[must_use]
-    pub const fn has_next_transition(&self) -> bool {
-        self.next_transition.is_some()
+    pub fn has_next_transition(&self) -> bool {
+        RefCell::borrow(&self.transitions).pending.is_some()
     }
 
     /// Clear transition override.
     #[cfg(feature = "transition")]
-    pub const fn clear_next_transition(&mut self) {
-        self.next_transition = None;
+    pub fn clear_next_transition(&mut self) {
+        let mut slot = RefCell::borrow_mut(&self.transitions);
+        slot.pending = None;
+        slot.active_for_change = None;
     }
 
     /// Navigate with a specific transition.
@@ -1129,19 +1329,21 @@ impl GlobalRouter {
 impl Default for GlobalRouter {
     fn default() -> Self {
         Self {
+            window_id: None,
             state: RouterState::new(),
             match_stack: MatchStack::new(),
             #[cfg(feature = "transition")]
             previous_stack: None,
-            #[cfg(feature = "cache")]
-            nested_cache: RouteCache::new(),
+            #[cfg(feature = "transition")]
+            previous_exit_views: HashMap::new(),
             named_routes: NamedRouteRegistry::new(),
             #[cfg(feature = "transition")]
-            next_transition: None,
-            component_cache: HashMap::new(),
-            component_cache_capacity: DEFAULT_COMPONENT_CACHE_CAPACITY,
-            cache_clock: Cell::new(0),
+            transitions: Rc::new(RefCell::new(TransitionSlot::default())),
+            component_cache: Rc::new(RefCell::new(ComponentCacheStore::new(
+                DEFAULT_COMPONENT_CACHE_CAPACITY,
+            ))),
             error_handlers: ErrorHandlers::new(),
+            default_page_theme: crate::widgets::DefaultPageTheme::default(),
             pending: None,
             nav_seq: 0,
             change_seq: 0,
@@ -1153,6 +1355,80 @@ impl Default for GlobalRouter {
 }
 
 impl Global for GlobalRouter {}
+
+/// Registry holding independent per-window [`GlobalRouter`] instances, keyed by
+/// [`WindowId`].
+#[derive(Default)]
+pub(crate) struct WindowRouters {
+    routers: HashMap<WindowId, GlobalRouter>,
+}
+
+impl WindowRouters {
+    pub(crate) fn get(&self, window_id: WindowId) -> Option<&GlobalRouter> {
+        self.routers.get(&window_id)
+    }
+
+    fn get_mut(&mut self, window_id: WindowId) -> Option<&mut GlobalRouter> {
+        self.routers.get_mut(&window_id)
+    }
+}
+
+impl Global for WindowRouters {}
+
+/// Identifies whether a navigation/render operation targets the process-wide
+/// [`GlobalRouter`] or a window-scoped router inside [`WindowRouters`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RouterScope {
+    Global,
+    Window(WindowId),
+}
+
+fn resolve_scope(cx: &App, window_id: WindowId) -> RouterScope {
+    if cx
+        .try_global::<WindowRouters>()
+        .is_some_and(|wr| wr.routers.contains_key(&window_id))
+    {
+        RouterScope::Window(window_id)
+    } else {
+        RouterScope::Global
+    }
+}
+
+fn with_scope_router<R>(
+    cx: &App,
+    scope: RouterScope,
+    f: impl FnOnce(&GlobalRouter) -> R,
+) -> Option<R> {
+    match scope {
+        RouterScope::Global => cx.try_global::<GlobalRouter>().map(f),
+        RouterScope::Window(wid) => cx
+            .try_global::<WindowRouters>()
+            .and_then(|wr| wr.get(wid))
+            .map(f),
+    }
+}
+
+fn update_scope_router<R>(
+    cx: &mut App,
+    scope: RouterScope,
+    f: impl FnOnce(&mut GlobalRouter) -> R,
+) -> Option<R> {
+    match scope {
+        RouterScope::Global => {
+            cx.try_global::<GlobalRouter>()?;
+            Some(cx.update_global::<GlobalRouter, _>(|router, _| f(router)))
+        }
+        RouterScope::Window(wid) => {
+            if !cx
+                .try_global::<WindowRouters>()
+                .is_some_and(|wr| wr.routers.contains_key(&wid))
+            {
+                return None;
+            }
+            cx.update_global::<WindowRouters, _>(|wr, _| wr.get_mut(wid).map(f))
+        }
+    }
+}
 
 // ============================================================================
 // Navigation operation type
@@ -1200,28 +1476,300 @@ impl NavIntent {
     }
 }
 
+#[cfg(feature = "guard")]
+struct PendingAsyncWork {
+    first_future: crate::guards::GuardFuture,
+    remaining_guards: Vec<(Arc<Route>, usize)>,
+    request: NavigationRequest,
+}
+
 /// A navigation waiting on async guards.
 #[derive(Clone)]
 struct PendingNavigation {
     id: u64,
     intent: NavIntent,
     redirect_depth: usize,
-    future: Rc<RefCell<Option<crate::guards::GuardFuture>>>,
+    #[cfg(feature = "guard")]
+    work: Rc<RefCell<Option<PendingAsyncWork>>>,
+    task: Rc<RefCell<Option<gpui::Task<()>>>>,
 }
 
-/// State restored when an `on_enter` hook denies a navigation.
-struct RouterSnapshot {
-    state: RouterState,
+/// Lightweight delta restored when an `on_enter` hook denies or redirects.
+struct NavigationRollback {
+    history: crate::history::HistoryUndo,
     match_stack: MatchStack,
     #[cfg(feature = "transition")]
     previous_stack: Option<MatchStack>,
+    #[cfg(feature = "transition")]
+    previous_exit_views: HashMap<usize, AnyView>,
 }
 
-/// A cached component view and when it was last rendered (for LRU eviction).
+/// One-shot transition override tied to `change_seq` so outlets read it without
+/// `update_global` and without stealing it from nested/sibling outlets.
+#[cfg(feature = "transition")]
+#[derive(Default)]
+struct TransitionSlot {
+    pending: Option<Transition>,
+    active_for_change: Option<(u64, Transition)>,
+}
+
+/// Key for cached component views, partitioned by `Option<WindowId>` so two
+/// windows never share window-bound entities or `FocusHandle`s.
+type ComponentCacheKey = (Option<WindowId>, String);
+
+/// Interior-mutable O(1) LRU component cache store.
+struct ComponentCacheStore {
+    entries: HashMap<ComponentCacheKey, CachedComponent>,
+    capacity: usize,
+    lru: ComponentLru,
+}
+
+impl ComponentCacheStore {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity: capacity.max(1),
+            lru: ComponentLru::default(),
+        }
+    }
+
+    fn get(&mut self, window_id: Option<WindowId>, key: &str) -> Option<AnyView> {
+        let lookup = (window_id, key.to_string());
+        let cached = self.entries.get(&lookup)?;
+        let slot = cached.slot;
+        let view = cached.view.clone();
+        self.lru.touch(slot);
+        Some(view)
+    }
+
+    fn peek_for_window(&self, window_id: Option<WindowId>, key: &str) -> Option<AnyView> {
+        if let Some(cached) = self.entries.get(&(window_id, key.to_string())) {
+            return Some(cached.view.clone());
+        }
+        if window_id.is_none() {
+            return self
+                .entries
+                .iter()
+                .find(|((_, k), _)| k == key)
+                .map(|(_, cached)| cached.view.clone());
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        window_id: Option<WindowId>,
+        route_id: Option<u64>,
+        route_path: Option<String>,
+        key: String,
+        view: AnyView,
+    ) {
+        let full_key = (window_id, key);
+        if let Some(existing) = self.entries.get_mut(&full_key) {
+            existing.view = view;
+            if route_id.is_some() {
+                existing.route_id = route_id;
+            }
+            if route_path.is_some() {
+                existing.route_path = route_path;
+            }
+            let slot = existing.slot;
+            self.lru.touch(slot);
+            return;
+        }
+
+        let cap = self.capacity.max(1);
+        while self.entries.len() >= cap {
+            let Some(oldest) = self.lru.pop_lru() else {
+                break;
+            };
+            trace_log!("Evicting cached component '{:?}'", oldest);
+            self.entries.remove(&oldest);
+        }
+
+        let slot = self.lru.push_mru(full_key.clone());
+        self.entries.insert(
+            full_key,
+            CachedComponent {
+                view,
+                slot,
+                route_id,
+                route_path,
+            },
+        );
+    }
+
+    fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+        while self.entries.len() > self.capacity {
+            let Some(oldest) = self.lru.pop_lru() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn evict_route(&mut self, route_id: u64) -> usize {
+        let keys: Vec<(ComponentCacheKey, usize)> = self
+            .entries
+            .iter()
+            .filter(|(_, cached)| cached.route_id == Some(route_id))
+            .map(|(k, cached)| (k.clone(), cached.slot))
+            .collect();
+        let dropped = keys.len();
+        for (key, slot) in keys {
+            self.entries.remove(&key);
+            self.lru.remove(slot);
+        }
+        dropped
+    }
+
+    fn evict_by_path(&mut self, route_path: &str) -> usize {
+        let prefix = component_key_prefix(route_path);
+        let keys: Vec<(ComponentCacheKey, usize)> = self
+            .entries
+            .iter()
+            .filter(|((_, key), cached)| {
+                cached.route_path.as_deref() == Some(route_path) || key.starts_with(&prefix)
+            })
+            .map(|(k, cached)| (k.clone(), cached.slot))
+            .collect();
+        let dropped = keys.len();
+        for (key, slot) in keys {
+            self.entries.remove(&key);
+            self.lru.remove(slot);
+        }
+        dropped
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+    }
+}
+
+/// A cached component view plus its O(1) LRU slot and route ownership metadata.
 #[derive(Clone)]
 struct CachedComponent {
     view: AnyView,
-    last_used: Cell<u64>,
+    slot: usize,
+    route_id: Option<u64>,
+    route_path: Option<String>,
+}
+
+/// Node in the arena-backed doubly-linked list tracking component cache recency.
+#[derive(Clone)]
+struct LruNode {
+    key: ComponentCacheKey,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// O(1) doubly-linked-list LRU order tracker (safe Rust, zero `unsafe`).
+#[derive(Clone, Default)]
+struct ComponentLru {
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl ComponentLru {
+    fn push_mru(&mut self, key: ComponentCacheKey) -> usize {
+        let node = LruNode {
+            key,
+            prev: None,
+            next: self.head,
+        };
+        let slot = if let Some(reused) = self.free.pop() {
+            self.nodes[reused] = Some(node);
+            reused
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(Some(node));
+            idx
+        };
+        if let Some(old_head) = self.head {
+            if let Some(head_node) = self.nodes[old_head].as_mut() {
+                head_node.prev = Some(slot);
+            }
+        } else {
+            self.tail = Some(slot);
+        }
+        self.head = Some(slot);
+        slot
+    }
+
+    fn touch(&mut self, slot: usize) {
+        if self.head == Some(slot) {
+            return;
+        }
+        let (prev, next) = match self.nodes.get(slot).and_then(Option::as_ref) {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(p_node) = self.nodes[p].as_mut() {
+                p_node.next = next;
+            }
+        }
+        if let Some(n) = next {
+            if let Some(n_node) = self.nodes[n].as_mut() {
+                n_node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(old_head) = self.head {
+            if let Some(h_node) = self.nodes[old_head].as_mut() {
+                h_node.prev = Some(slot);
+            }
+        }
+        if let Some(node) = self.nodes[slot].as_mut() {
+            node.prev = None;
+            node.next = self.head;
+        }
+        self.head = Some(slot);
+        if self.tail.is_none() {
+            self.tail = Some(slot);
+        }
+    }
+
+    fn remove(&mut self, slot: usize) -> Option<ComponentCacheKey> {
+        let node = self.nodes.get_mut(slot)?.take()?;
+        if let Some(p) = node.prev {
+            if let Some(p_node) = self.nodes[p].as_mut() {
+                p_node.next = node.next;
+            }
+        } else {
+            self.head = node.next;
+        }
+        if let Some(n) = node.next {
+            if let Some(n_node) = self.nodes[n].as_mut() {
+                n_node.prev = node.prev;
+            }
+        } else {
+            self.tail = node.prev;
+        }
+        self.free.push(slot);
+        Some(node.key)
+    }
+
+    fn pop_lru(&mut self) -> Option<ComponentCacheKey> {
+        let tail = self.tail?;
+        self.remove(tail)
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+    }
 }
 
 /// Log a warning when `route` (or one of its children) can never match
@@ -1310,22 +1858,81 @@ where
     cx.set_global(router);
 }
 
-/// Navigate to a path using the global router and refresh all windows.
+/// Initialize an isolated router for a specific GPUI [`Window`].
 ///
-/// This is a convenience shortcut equivalent to
-/// `cx.update_global::<GlobalRouter, _>(|r, cx| r.push(path, cx))`.
+/// Each window initialized via `init_window_router` gets its own independent
+/// history, match stack, pending async navigation, transition state, and
+/// component cache. Widgets rendered inside `window` (`RouterView`,
+/// `RouterOutlet`, `render_router_outlet`, `Route::component*`,
+/// `with_mouse_navigation`) automatically resolve to this window's router.
+pub fn init_window_router<F>(window: &Window, cx: &mut App, configure: F)
+where
+    F: FnOnce(&mut GlobalRouter),
+{
+    init_router_for_window(window.window_handle().window_id(), cx, configure);
+}
+
+/// Initialize an isolated router for a specific [`WindowId`].
+pub fn init_router_for_window<F>(window_id: WindowId, cx: &mut App, configure: F)
+where
+    F: FnOnce(&mut GlobalRouter),
+{
+    let mut router = GlobalRouter::new_for_window(window_id);
+    configure(&mut router);
+    if !cx.has_global::<WindowRouters>() {
+        cx.set_global(WindowRouters::default());
+    }
+    cx.update_global::<WindowRouters, _>(|wr, _| {
+        wr.routers.insert(window_id, router);
+    });
+}
+
+/// Remove the window-scoped router and clean up tracked routed views and
+/// outlet depth state for a closed window.
+pub fn remove_window_router(window_id: WindowId, cx: &mut App) -> Option<GlobalRouter> {
+    crate::resolve::clear_window_outlet_depth(window_id);
+    ROUTED_VIEWS.with(|map| {
+        map.borrow_mut().remove(&RouterScope::Window(window_id));
+    });
+    if !cx.has_global::<WindowRouters>() {
+        return None;
+    }
+    cx.update_global::<WindowRouters, _>(|wr, _| wr.routers.remove(&window_id))
+}
+
+/// Non-panicking lookup of the process-wide [`GlobalRouter`].
+#[must_use]
+pub fn try_router(cx: &App) -> Option<&GlobalRouter> {
+    cx.try_global::<GlobalRouter>()
+}
+
+/// Non-panicking lookup of the router active for `window_id`: returns that
+/// window's isolated router if initialized via [`init_window_router`], or
+/// falls back to the process-wide [`GlobalRouter`].
+#[must_use]
+pub fn try_router_for_window(cx: &App, window_id: WindowId) -> Option<&GlobalRouter> {
+    if let Some(router) = cx
+        .try_global::<WindowRouters>()
+        .and_then(|wr| wr.get(window_id))
+    {
+        return Some(router);
+    }
+    cx.try_global::<GlobalRouter>()
+}
+
+/// Navigate to a path using the global router and refresh routed views.
 pub fn navigate(cx: &mut App, path: impl Into<String>) {
-    let path = path.into();
-    let _ = run_navigation(cx, |router, cx| router.push(path, cx));
+    let _ = drive_navigation_intent(cx, NavIntent::new(path.into(), NavigateOp::Push));
 }
 
 /// Return the current path from the global router.
 pub fn current_path(cx: &App) -> String {
-    cx.router().current_path().to_string()
+    cx.try_global::<GlobalRouter>()
+        .map_or_else(String::new, |r| r.current_path().to_string())
 }
 
 // ============================================================================
-// NavigatorHandle
+// NavigatorHandle & WindowNavigatorHandle
 // ============================================================================
 
 /// Handle returned by [`Navigator::of`] for fluent chained navigation.
@@ -1368,6 +1975,39 @@ impl<C: BorrowAppContext + BorrowMut<App>> NavigatorHandle<'_, C> {
     }
 }
 
+/// Handle returned by [`Navigator::of_window`] for fluent window-scoped navigation.
+#[must_use]
+pub struct WindowNavigatorHandle<'a, C: BorrowAppContext> {
+    window_id: WindowId,
+    cx: &'a mut C,
+}
+
+impl<C: BorrowAppContext + BorrowMut<App>> WindowNavigatorHandle<'_, C> {
+    /// Navigate to a new path in this window.
+    pub fn push(self, route: impl IntoRoute) -> Self {
+        Navigator::push_for_window(self.window_id, self.cx, route);
+        self
+    }
+
+    /// Replace current path without adding to history in this window.
+    pub fn replace(self, route: impl IntoRoute) -> Self {
+        Navigator::replace_for_window(self.window_id, self.cx, route);
+        self
+    }
+
+    /// Go back to the previous route in this window.
+    pub fn pop(self) -> Self {
+        Navigator::back_for_window(self.window_id, self.cx);
+        self
+    }
+
+    /// Go forward in history in this window.
+    pub fn forward(self) -> Self {
+        Navigator::forward_for_window(self.window_id, self.cx);
+        self
+    }
+}
+
 // ============================================================================
 // Navigator
 // ============================================================================
@@ -1398,6 +2038,234 @@ impl Navigator {
         NavigatorHandle { cx }
     }
 
+    /// Get a [`WindowNavigatorHandle`] for chained navigation calls targeting `window_id`.
+    pub const fn of_window<C: BorrowAppContext + BorrowMut<App>>(
+        window_id: WindowId,
+        cx: &mut C,
+    ) -> WindowNavigatorHandle<'_, C> {
+        WindowNavigatorHandle { window_id, cx }
+    }
+
+    /// Non-panicking lookup of the current path on the global router.
+    #[must_use]
+    pub fn try_current_path(cx: &App) -> Option<String> {
+        cx.try_global::<GlobalRouter>()
+            .map(|r| r.current_path().to_string())
+    }
+
+    /// Navigate to a new path in `window` (using its window-scoped router if
+    /// initialized, otherwise falling back to the global router).
+    pub fn push_in(
+        window: &Window,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) {
+        let _ = Self::try_push_for_window(window.window_handle().window_id(), cx, route);
+    }
+
+    /// Navigate to a new path in `window` and return the pipeline's [`NavigationResult`].
+    pub fn try_push_in(
+        window: &Window,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) -> NavigationResult {
+        Self::try_push_for_window(window.window_handle().window_id(), cx, route)
+    }
+
+    /// Navigate to a new path in the router for `window_id`.
+    pub fn push_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) {
+        let _ = Self::try_push_for_window(window_id, cx, route);
+    }
+
+    /// Navigate to a new path in the router for `window_id` and return the pipeline result.
+    pub fn try_push_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) -> NavigationResult {
+        let app = cx.borrow_mut();
+        let scope = resolve_scope(app, window_id);
+        let descriptor = route.into_route();
+        drive_navigation_intent_for(app, scope, NavIntent::new(descriptor.path, NavigateOp::Push), 0)
+    }
+
+    /// Replace the current path in `window`.
+    pub fn replace_in(
+        window: &Window,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) {
+        let _ = Self::try_replace_for_window(window.window_handle().window_id(), cx, route);
+    }
+
+    /// Replace the current path in `window` and return the pipeline's [`NavigationResult`].
+    pub fn try_replace_in(
+        window: &Window,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) -> NavigationResult {
+        Self::try_replace_for_window(window.window_handle().window_id(), cx, route)
+    }
+
+    /// Replace the current path in the router for `window_id`.
+    pub fn replace_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) {
+        let _ = Self::try_replace_for_window(window_id, cx, route);
+    }
+
+    /// Replace the current path in the router for `window_id` and return the pipeline result.
+    pub fn try_replace_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) -> NavigationResult {
+        let app = cx.borrow_mut();
+        let scope = resolve_scope(app, window_id);
+        let descriptor = route.into_route();
+        drive_navigation_intent_for(
+            app,
+            scope,
+            NavIntent::new(descriptor.path, NavigateOp::Replace),
+            0,
+        )
+    }
+
+    /// Go back in `window`'s history.
+    pub fn back_in(window: &Window, cx: &mut (impl BorrowAppContext + BorrowMut<App>)) {
+        let _ = Self::try_back_for_window(window.window_handle().window_id(), cx);
+    }
+
+    /// Alias for [`back_in`](Self::back_in).
+    pub fn pop_in(window: &Window, cx: &mut (impl BorrowAppContext + BorrowMut<App>)) {
+        Self::back_in(window, cx);
+    }
+
+    /// Go back in `window`'s history and return the result, or `None` at start of history.
+    pub fn try_back_in(
+        window: &Window,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+    ) -> Option<NavigationResult> {
+        Self::try_back_for_window(window.window_handle().window_id(), cx)
+    }
+
+    /// Go back in the history of `window_id`.
+    pub fn back_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+    ) {
+        let _ = Self::try_back_for_window(window_id, cx);
+    }
+
+    /// Go back in the history of `window_id` and return the result, or `None` at start of history.
+    pub fn try_back_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+    ) -> Option<NavigationResult> {
+        let app = cx.borrow_mut();
+        let scope = resolve_scope(app, window_id);
+        let target = with_scope_router(app, scope, |r| {
+            r.state.peek_back_path().map(str::to_string)
+        })??;
+        Some(drive_navigation_intent_for(
+            app,
+            scope,
+            NavIntent::new(target, NavigateOp::Back),
+            0,
+        ))
+    }
+
+    /// Go forward in `window`'s history.
+    pub fn forward_in(window: &Window, cx: &mut (impl BorrowAppContext + BorrowMut<App>)) {
+        let _ = Self::try_forward_for_window(window.window_handle().window_id(), cx);
+    }
+
+    /// Go forward in `window`'s history and return the result, or `None` at end of history.
+    pub fn try_forward_in(
+        window: &Window,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+    ) -> Option<NavigationResult> {
+        Self::try_forward_for_window(window.window_handle().window_id(), cx)
+    }
+
+    /// Go forward in the history of `window_id`.
+    pub fn forward_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+    ) {
+        let _ = Self::try_forward_for_window(window_id, cx);
+    }
+
+    /// Go forward in the history of `window_id` and return the result, or `None` at end of history.
+    pub fn try_forward_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+    ) -> Option<NavigationResult> {
+        let app = cx.borrow_mut();
+        let scope = resolve_scope(app, window_id);
+        let target = with_scope_router(app, scope, |r| {
+            r.state.peek_forward_path().map(str::to_string)
+        })??;
+        Some(drive_navigation_intent_for(
+            app,
+            scope,
+            NavIntent::new(target, NavigateOp::Forward),
+            0,
+        ))
+    }
+
+    /// Return the current path for `window` (non-panicking).
+    #[must_use]
+    pub fn current_path_in(window: &Window, cx: &App) -> Option<String> {
+        Self::current_path_for_window(window.window_handle().window_id(), cx)
+    }
+
+    /// Return the current path for `window_id` (non-panicking).
+    #[must_use]
+    pub fn current_path_for_window(window_id: WindowId, cx: &App) -> Option<String> {
+        try_router_for_window(cx, window_id).map(|r| r.current_path().to_string())
+    }
+
+    /// Return the current route params for `window_id`.
+    #[must_use]
+    pub fn params_for_window(window_id: WindowId, cx: &App) -> RouteParams {
+        try_router_for_window(cx, window_id)
+            .map(|r| r.match_stack().params())
+            .unwrap_or_default()
+    }
+
+    /// Return the current query params for `window_id`.
+    #[must_use]
+    pub fn query_for_window(window_id: WindowId, cx: &App) -> QueryParams {
+        try_router_for_window(cx, window_id)
+            .map(GlobalRouter::current_query)
+            .unwrap_or_default()
+    }
+
+    /// Return whether `window_id`'s history can go back.
+    #[must_use]
+    pub fn can_go_back_for_window(window_id: WindowId, cx: &App) -> bool {
+        try_router_for_window(cx, window_id).is_some_and(GlobalRouter::can_go_back)
+    }
+
+    /// Return whether `window_id`'s history can go forward.
+    #[must_use]
+    pub fn can_go_forward_for_window(window_id: WindowId, cx: &App) -> bool {
+        try_router_for_window(cx, window_id).is_some_and(GlobalRouter::can_go_forward)
+    }
+
+    /// Return whether `window_id`'s router has a pending async navigation.
+    #[must_use]
+    pub fn is_pending_for_window(window_id: WindowId, cx: &App) -> bool {
+        try_router_for_window(cx, window_id).is_some_and(GlobalRouter::is_pending)
+    }
+
     /// Navigate to a new path.
     ///
     /// Use [`try_push`](Self::try_push) to learn whether a guard blocked it.
@@ -1415,9 +2283,7 @@ impl Navigator {
     ) -> NavigationResult {
         let descriptor = route.into_route();
         debug_log!("Navigator::push: pushing path '{}'", descriptor.path);
-        run_navigation(cx.borrow_mut(), |router, app| {
-            router.push(descriptor.path, app)
-        })
+        drive_navigation_intent(cx.borrow_mut(), NavIntent::new(descriptor.path, NavigateOp::Push))
     }
 
     /// Replace current path without adding to history.
@@ -1431,9 +2297,10 @@ impl Navigator {
         route: impl IntoRoute,
     ) -> NavigationResult {
         let descriptor = route.into_route();
-        run_navigation(cx.borrow_mut(), |router, app| {
-            router.replace(descriptor.path, app)
-        })
+        drive_navigation_intent(
+            cx.borrow_mut(),
+            NavIntent::new(descriptor.path, NavigateOp::Replace),
+        )
     }
 
     /// Push a new path with associated [`HistoryState`] data.
@@ -1443,9 +2310,9 @@ impl Navigator {
         state: HistoryState,
     ) {
         let descriptor = route.into_route();
-        let _ = run_navigation(cx.borrow_mut(), |router, app| {
-            router.push_with_state(descriptor.path, state, app)
-        });
+        let mut intent = NavIntent::new(descriptor.path, NavigateOp::Push);
+        intent.state = Some(state);
+        let _ = drive_navigation_intent(cx.borrow_mut(), intent);
     }
 
     /// Replace current path with associated [`HistoryState`] data.
@@ -1455,9 +2322,9 @@ impl Navigator {
         state: HistoryState,
     ) {
         let descriptor = route.into_route();
-        let _ = run_navigation(cx.borrow_mut(), |router, app| {
-            router.replace_with_state(descriptor.path, state, app)
-        });
+        let mut intent = NavIntent::new(descriptor.path, NavigateOp::Replace);
+        intent.state = Some(state);
+        let _ = drive_navigation_intent(cx.borrow_mut(), intent);
     }
 
     /// Return the current [`HistoryEntry`] (path + optional state).
@@ -1477,7 +2344,16 @@ impl Navigator {
 
     /// Go back and return the pipeline's result, or `None` at the start of history.
     pub fn try_back(cx: &mut (impl BorrowAppContext + BorrowMut<App>)) -> Option<NavigationResult> {
-        run_optional_navigation(cx.borrow_mut(), GlobalRouter::back)
+        let app = cx.borrow_mut();
+        let target = app
+            .try_global::<GlobalRouter>()?
+            .state
+            .peek_back_path()?
+            .to_string();
+        Some(drive_navigation_intent(
+            app,
+            NavIntent::new(target, NavigateOp::Back),
+        ))
     }
 
     /// Go forward in history.
@@ -1489,7 +2365,16 @@ impl Navigator {
     pub fn try_forward(
         cx: &mut (impl BorrowAppContext + BorrowMut<App>),
     ) -> Option<NavigationResult> {
-        run_optional_navigation(cx.borrow_mut(), GlobalRouter::forward)
+        let app = cx.borrow_mut();
+        let target = app
+            .try_global::<GlobalRouter>()?
+            .state
+            .peek_forward_path()?
+            .to_string();
+        Some(drive_navigation_intent(
+            app,
+            NavIntent::new(target, NavigateOp::Forward),
+        ))
     }
 
     /// Get current path (including any query string).
@@ -1543,9 +2428,13 @@ impl Navigator {
         name: &str,
         params: &RouteParams,
     ) -> Option<NavigationResult> {
-        run_optional_navigation(cx.borrow_mut(), |router, app| {
-            router.push_named(name, params, app)
-        })
+        let app = cx.borrow_mut();
+        let url = app.global::<GlobalRouter>().url_for(name, params)?;
+        debug_log!("Named route '{}' resolved to '{}'", name, url);
+        Some(drive_navigation_intent(
+            app,
+            NavIntent::new(url, NavigateOp::Push),
+        ))
     }
 
     /// Generate URL for a named route.
@@ -1555,10 +2444,13 @@ impl Navigator {
 
     /// Set transition for the next navigation.
     #[cfg(feature = "transition")]
-    pub fn set_next_transition(cx: &mut impl BorrowAppContext, transition: Transition) {
-        cx.update_global::<GlobalRouter, _>(|router, _| {
-            router.set_next_transition(transition);
-        });
+    pub fn set_next_transition(
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        transition: Transition,
+    ) {
+        cx.borrow_mut()
+            .global::<GlobalRouter>()
+            .set_pending_transition(transition);
     }
 
     /// Navigate with a specific transition.
@@ -1569,9 +2461,10 @@ impl Navigator {
         transition: Transition,
     ) {
         let descriptor = route.into_route();
-        let _ = run_navigation(cx.borrow_mut(), |router, app| {
-            router.push_with_transition(descriptor.path, transition, app)
-        });
+        let app = cx.borrow_mut();
+        app.global::<GlobalRouter>()
+            .set_pending_transition(transition);
+        let _ = drive_navigation_intent(app, NavIntent::new(descriptor.path, NavigateOp::Push));
     }
 
     /// Replace with a specific transition.
@@ -1582,9 +2475,10 @@ impl Navigator {
         transition: Transition,
     ) {
         let descriptor = route.into_route();
-        let _ = run_navigation(cx.borrow_mut(), |router, app| {
-            router.replace_with_transition(descriptor.path, transition, app)
-        });
+        let app = cx.borrow_mut();
+        app.global::<GlobalRouter>()
+            .set_pending_transition(transition);
+        let _ = drive_navigation_intent(app, NavIntent::new(descriptor.path, NavigateOp::Replace));
     }
 
     /// Push named route with a specific transition.
@@ -1595,10 +2489,13 @@ impl Navigator {
         params: &RouteParams,
         transition: Transition,
     ) {
-        let _ = run_optional_navigation(cx.borrow_mut(), |router, app| {
-            router.set_next_transition(transition);
-            router.push_named(name, params, app)
-        });
+        let app = cx.borrow_mut();
+        let Some(url) = app.global::<GlobalRouter>().url_for(name, params) else {
+            return;
+        };
+        app.global::<GlobalRouter>()
+            .set_pending_transition(transition);
+        let _ = drive_navigation_intent(app, NavIntent::new(url, NavigateOp::Push));
     }
 }
 
@@ -1606,77 +2503,506 @@ impl Navigator {
 // Navigation driver
 // ============================================================================
 
-/// Run a navigation on the global router, refresh windows, and drive any
-/// async guards it is waiting on.
-fn run_navigation(
-    cx: &mut App,
-    navigate: impl FnOnce(&mut GlobalRouter, &App) -> NavigationResult,
-) -> NavigationResult {
-    run_optional_navigation(cx, |router, app| Some(navigate(router, app))).unwrap_or_else(|| {
-        NavigationResult::Error(crate::error::NavigationError::NavigationFailed {
-            message: "navigation returned no result".into(),
-        })
-    })
+/// Drive a navigation intent without holding `update_global::<GlobalRouter>`
+/// across user callbacks (guards, lifecycle hooks, middleware), so callbacks
+/// can freely read `Navigator::current_path(cx)` / `cx.global::<GlobalRouter>()`
+/// without panicking. Also skips `update_global` and `redraw_routed_views` when
+/// navigation is blocked without mutating state.
+#[allow(clippy::too_many_lines)]
+fn drive_navigation_intent(cx: &mut App, intent: NavIntent) -> NavigationResult {
+    drive_navigation_intent_for(cx, RouterScope::Global, intent, 0)
 }
 
-fn run_optional_navigation(
-    cx: &mut App,
-    navigate: impl FnOnce(&mut GlobalRouter, &App) -> Option<NavigationResult>,
-) -> Option<NavigationResult> {
-    let result = cx.update_global::<GlobalRouter, _>(|router, cx| navigate(router, cx));
-    if result.as_ref().is_some_and(NavigationResult::is_pending) {
-        drive_pending_navigation(cx);
+fn reenter_exited(already_exited: &mut Vec<Arc<Route>>, cx: &App, to: &str, from: &str) {
+    if already_exited.is_empty() {
+        return;
     }
-    redraw_routed_views(cx);
-    result
+    let req = NavigationRequest::with_from(to.to_string(), from.to_string());
+    for route in already_exited.drain(..).rev() {
+        if let Some(ref lifecycle) = route.lifecycle {
+            let _ = lifecycle.on_enter(cx, &req);
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn drive_navigation_intent_for(
+    cx: &mut App,
+    scope: RouterScope,
+    mut intent: NavIntent,
+    mut redirect_depth: usize,
+) -> NavigationResult {
+    let mut already_exited: Vec<Arc<Route>> = Vec::new();
+    loop {
+        let path = intent.path.clone();
+        if redirect_depth >= MAX_REDIRECT_DEPTH {
+            #[cfg(feature = "transition")]
+            let _ = with_scope_router(cx, scope, GlobalRouter::clear_pending_transition);
+            let current = with_scope_router(cx, scope, |r| r.current_path().to_string())
+                .unwrap_or_default();
+            reenter_exited(&mut already_exited, cx, &current, &path);
+            error_log!(
+                "Redirect loop detected (depth {}) navigating to '{}'",
+                redirect_depth,
+                path
+            );
+            return NavigationResult::Blocked {
+                reason: format!("Redirect loop detected (depth {redirect_depth}): target '{path}'"),
+                redirect: None,
+            };
+        }
+
+        if !intent.resumed && with_scope_router(cx, scope, GlobalRouter::is_pending).unwrap_or(false)
+        {
+            let _ = update_scope_router(cx, scope, GlobalRouter::cancel_pending);
+        }
+
+        // Snapshot read-only inputs for this attempt, then drop the global borrow
+        // before running any guard/lifecycle/middleware callbacks.
+        let Some((from, target_stack, common, leaving)) = with_scope_router(cx, scope, |router| {
+            let from = router.current_path().to_string();
+            info_log!("Navigation {:?}: '{}' → '{}'", intent.op, from, path);
+            let target_stack = resolve_match_stack(router.state.routes(), &path);
+            let common = common_prefix_len(&router.match_stack, &target_stack);
+            let leaving: Vec<(Arc<Route>, Option<AnyView>)> = router.match_stack.entries()[common..]
+                .iter()
+                .rev()
+                .map(|entry| (Arc::clone(&entry.route), router.page_view(entry)))
+                .collect();
+            (from, target_stack, common, leaving)
+        }) else {
+            return NavigationResult::Blocked {
+                reason: "Router is not initialized".to_string(),
+                redirect: None,
+            };
+        };
+
+        let request = NavigationRequest::with_from(path.clone(), from.clone())
+            .with_params(target_stack.params());
+
+        // Step 1: Sync + async guards (router is readable in `cx`)
+        #[cfg(feature = "guard")]
+        {
+            match GlobalRouter::run_guards(&target_stack, cx, &request) {
+                NavigationAction::Continue => {}
+                NavigationAction::Deny { reason } => {
+                    #[cfg(feature = "transition")]
+                    let _ = with_scope_router(cx, scope, GlobalRouter::clear_pending_transition);
+                    reenter_exited(&mut already_exited, cx, &from, &path);
+                    warn_log!("Navigation to '{}' blocked: {}", path, reason);
+                    return NavigationResult::Blocked {
+                        reason,
+                        redirect: None,
+                    };
+                }
+                NavigationAction::Redirect { to, reason } => {
+                    debug_log!(
+                        "Guard redirecting from '{}' to '{}': {:?}",
+                        path,
+                        to,
+                        reason
+                    );
+                    intent = intent.redirect(to);
+                    redirect_depth += 1;
+                    continue;
+                }
+            }
+
+            if !intent.resumed {
+                if let Some(work) = GlobalRouter::start_first_async_guard(&target_stack, cx, &request)
+                {
+                    debug_log!(
+                        "Navigation to '{}' waits on async guard(s) ({} remaining after first)",
+                        path,
+                        work.remaining_guards.len()
+                    );
+                    let _ = update_scope_router(cx, scope, |router| {
+                        router.nav_seq += 1;
+                        router.pending = Some(PendingNavigation {
+                            id: router.nav_seq,
+                            intent,
+                            redirect_depth,
+                            work: Rc::new(RefCell::new(Some(work))),
+                            task: Rc::new(RefCell::new(None)),
+                        });
+                    });
+                    drive_pending_navigation_for(cx, scope);
+                    redraw_routed_views_for(cx, scope);
+                    return NavigationResult::Pending { path };
+                }
+            }
+        }
+
+        // Step 2: can_deactivate (leaf first, router readable)
+        let mut deactivate_action = NavigationAction::Continue;
+        for (route, page) in &leaving {
+            if already_exited.iter().any(|r| r.id() == route.id()) {
+                continue;
+            }
+            if let Some(ref lifecycle) = route.lifecycle {
+                let action = lifecycle.can_deactivate_page(cx, page.as_ref());
+                if !matches!(action, NavigationAction::Continue) {
+                    deactivate_action = action;
+                    break;
+                }
+            }
+        }
+        match deactivate_action {
+            NavigationAction::Continue => {}
+            NavigationAction::Deny { reason } => {
+                #[cfg(feature = "transition")]
+                let _ = with_scope_router(cx, scope, GlobalRouter::clear_pending_transition);
+                reenter_exited(&mut already_exited, cx, &from, &path);
+                warn_log!(
+                    "Lifecycle can_deactivate blocked leaving '{}': {}",
+                    from,
+                    reason
+                );
+                return NavigationResult::Blocked {
+                    reason,
+                    redirect: None,
+                };
+            }
+            NavigationAction::Redirect { to, .. } => {
+                intent = intent.redirect(to);
+                redirect_depth += 1;
+                continue;
+            }
+        }
+
+        // Step 3: on_exit (leaf first, router readable)
+        let mut exit_action = NavigationAction::Continue;
+        for (route, _) in &leaving {
+            if already_exited.iter().any(|r| r.id() == route.id()) {
+                continue;
+            }
+            if let Some(ref lifecycle) = route.lifecycle {
+                let action = lifecycle.on_exit(cx);
+                match action {
+                    NavigationAction::Continue => already_exited.push(Arc::clone(route)),
+                    NavigationAction::Redirect { .. } => {
+                        already_exited.push(Arc::clone(route));
+                        exit_action = action;
+                        break;
+                    }
+                    other => {
+                        exit_action = other;
+                        break;
+                    }
+                }
+            }
+        }
+        match exit_action {
+            NavigationAction::Continue => {}
+            NavigationAction::Deny { reason } => {
+                #[cfg(feature = "transition")]
+                let _ = with_scope_router(cx, scope, GlobalRouter::clear_pending_transition);
+                reenter_exited(&mut already_exited, cx, &from, &path);
+                warn_log!("Lifecycle on_exit blocked leaving '{}': {}", from, reason);
+                return NavigationResult::Blocked {
+                    reason,
+                    redirect: None,
+                };
+            }
+            NavigationAction::Redirect { to, .. } => {
+                intent = intent.redirect(to);
+                redirect_depth += 1;
+                continue;
+            }
+        }
+
+        // Step 4: before middleware (router readable)
+        #[cfg(feature = "middleware")]
+        GlobalRouter::run_middleware_before(&target_stack, cx, &request);
+
+        // Step 5: Perform history + match_stack mutation inside a short update_global
+        let entering_routes: Vec<Arc<Route>> = target_stack.entries()[common..]
+            .iter()
+            .map(|entry| Arc::clone(&entry.route))
+            .collect();
+        let entering_has_enter_hooks = entering_routes.iter().any(|route| {
+            route
+                .lifecycle
+                .as_ref()
+                .is_some_and(|lifecycle| lifecycle.has_enter_hook())
+        });
+
+        let Some(mutation) = update_scope_router(cx, scope, |router| {
+            let release_after = router.departing_non_keep_alive(common);
+            match router.perform_navigation_undoable(
+                &intent,
+                target_stack.clone(),
+                entering_has_enter_hooks,
+            ) {
+                Ok((event, rollback)) => Ok((event, rollback, release_after)),
+                Err(result) => Err(result),
+            }
+        }) else {
+            return NavigationResult::Blocked {
+                reason: "Router is not initialized".to_string(),
+                redirect: None,
+            };
+        };
+        let (event, rollback, release_after) = match mutation {
+            Ok(ok) => ok,
+            Err(result) => {
+                #[cfg(feature = "middleware")]
+                GlobalRouter::run_middleware_after(&target_stack, cx, &request);
+                #[cfg(feature = "transition")]
+                let _ = with_scope_router(cx, scope, GlobalRouter::clear_pending_transition);
+                reenter_exited(&mut already_exited, cx, &from, &path);
+                return result;
+            }
+        };
+
+        // Step 6: on_enter (root first, router readable and already at new path)
+        let mut entered_routes: Vec<Arc<Route>> = Vec::new();
+        let mut enter_action = NavigationAction::Continue;
+        for route in &entering_routes {
+            if let Some(ref lifecycle) = route.lifecycle {
+                let action = lifecycle.on_enter(cx, &request);
+                match action {
+                    NavigationAction::Continue => entered_routes.push(Arc::clone(route)),
+                    other => {
+                        enter_action = other;
+                        break;
+                    }
+                }
+            }
+        }
+        match enter_action {
+            NavigationAction::Continue => {}
+            NavigationAction::Deny { reason } => {
+                warn_log!(
+                    "Lifecycle on_enter denied entry to '{}': {}",
+                    event.to,
+                    reason
+                );
+                for route in entered_routes.iter().rev() {
+                    if let Some(ref lifecycle) = route.lifecycle {
+                        let _ = lifecycle.on_exit(cx);
+                    }
+                }
+                let _ = update_scope_router(cx, scope, |router| {
+                    #[cfg(feature = "transition")]
+                    router.clear_pending_transition();
+                    if let Some(rollback) = rollback {
+                        router.apply_rollback(rollback);
+                    }
+                });
+                reenter_exited(&mut already_exited, cx, &from, &event.to);
+                #[cfg(feature = "middleware")]
+                GlobalRouter::run_middleware_after(&target_stack, cx, &request);
+                return NavigationResult::Blocked {
+                    reason,
+                    redirect: None,
+                };
+            }
+            NavigationAction::Redirect { to, .. } => {
+                for route in entered_routes.iter().rev() {
+                    if let Some(ref lifecycle) = route.lifecycle {
+                        let _ = lifecycle.on_exit(cx);
+                    }
+                }
+                let _ = update_scope_router(cx, scope, |router| {
+                    if let Some(rollback) = rollback {
+                        router.apply_rollback(rollback);
+                    }
+                });
+                #[cfg(feature = "middleware")]
+                GlobalRouter::run_middleware_after(&target_stack, cx, &request);
+                intent = intent.redirect(to);
+                redirect_depth += 1;
+                continue;
+            }
+        }
+
+        // If a redirect landed back on routes that exited earlier in this chain, re-enter them.
+        if !already_exited.is_empty() {
+            let kept_ids: Vec<u64> = target_stack.entries()[..common]
+                .iter()
+                .map(|e| e.route.id())
+                .collect();
+            for route in already_exited.iter().rev() {
+                if kept_ids.contains(&route.id()) {
+                    if let Some(ref lifecycle) = route.lifecycle {
+                        let _ = lifecycle.on_enter(cx, &request);
+                    }
+                }
+            }
+        }
+
+        // Step 7: after middleware (router readable)
+        #[cfg(feature = "middleware")]
+        GlobalRouter::run_middleware_after(&target_stack, cx, &request);
+
+        // Step 8: Finalize eviction, transition promotion, and change event
+        let final_path = event.to.clone();
+        let _ = update_scope_router(cx, scope, |router| {
+            router.finalize_navigation(release_after, event);
+        });
+        redraw_routed_views_for(cx, scope);
+
+        info_log!(
+            "Navigation complete: '{}' (stack depth: {})",
+            final_path,
+            with_scope_router(cx, scope, |r| r.match_stack.len()).unwrap_or(0)
+        );
+        return NavigationResult::Success { path: final_path };
+    }
 }
 
 thread_local! {
-    /// The views that drew routed content since the last navigation.
-    static ROUTED_VIEWS: RefCell<std::collections::HashSet<gpui::EntityId>> =
+    /// The views that drew routed content since the last navigation, grouped by
+    /// router scope so navigating Window A only notifies Window A's views.
+    static ROUTED_VIEWS: RefCell<HashMap<RouterScope, std::collections::HashSet<gpui::EntityId>>> =
         RefCell::default();
 }
 
-/// Notes that the view `view` drew routed content, so the next navigation
-/// draws it again. Kept outside the router global: writing a global while
-/// drawing makes retained-mode GPUI rebuild every view that reads it.
+/// Notes that the view `view` drew routed content for the global router, so
+/// the next global navigation draws it again.
 pub fn note_routed_view(view: gpui::EntityId) {
-    ROUTED_VIEWS.with(|views| views.borrow_mut().insert(view));
+    ROUTED_VIEWS.with(|views| {
+        views
+            .borrow_mut()
+            .entry(RouterScope::Global)
+            .or_default()
+            .insert(view);
+    });
 }
 
-/// Draws what a navigation changed.
-///
-/// Under retained-mode GPUI `refresh_windows` rebuilds every
-/// view of every window. The views that read the router are already marked
-/// changed by the navigation's write to it; they only need their windows
-/// drawn, which notifying the views that drew routed content does. A window
-/// that reads the router without drawing an outlet, a `RouterView` or a
-/// `router_link` is not drawn by a navigation then.
-fn redraw_routed_views(cx: &mut App) {
-    for view in ROUTED_VIEWS.with(|views| std::mem::take(&mut *views.borrow_mut())) {
+/// Notes that the view `view` drew routed content inside `window_id`, so the
+/// next navigation affecting `window_id` draws it again without waking other windows.
+pub fn note_routed_view_in(window_id: WindowId, view: gpui::EntityId) {
+    ROUTED_VIEWS.with(|views| {
+        views
+            .borrow_mut()
+            .entry(RouterScope::Window(window_id))
+            .or_default()
+            .insert(view);
+    });
+}
+
+/// Draws what a navigation in `scope` changed without notifying unrelated windows.
+fn redraw_routed_views_for(cx: &mut App, scope: RouterScope) {
+    let to_notify: Vec<gpui::EntityId> = ROUTED_VIEWS.with(|views| {
+        let mut map = views.borrow_mut();
+        match scope {
+            RouterScope::Window(wid) => map
+                .remove(&RouterScope::Window(wid))
+                .map(|set| set.into_iter().collect())
+                .unwrap_or_default(),
+            RouterScope::Global => {
+                // Notify global-scoped views AND window views that do not have
+                // an isolated window router (i.e., windows using GlobalRouter).
+                let isolated: std::collections::HashSet<WindowId> = cx
+                    .try_global::<WindowRouters>()
+                    .map(|wr| wr.routers.keys().copied().collect())
+                    .unwrap_or_default();
+                let mut result = Vec::new();
+                let keys: Vec<RouterScope> = map
+                    .keys()
+                    .copied()
+                    .filter(|k| match k {
+                        RouterScope::Global => true,
+                        RouterScope::Window(wid) => !isolated.contains(wid),
+                    })
+                    .collect();
+                for k in keys {
+                    if let Some(set) = map.remove(&k) {
+                        result.extend(set);
+                    }
+                }
+                result
+            }
+        }
+    });
+
+    for view in to_notify {
         cx.notify(view);
     }
 }
 
-/// Spawn the pending navigation's async guards on the foreground executor and
-/// finish the navigation when they resolve.
-fn drive_pending_navigation(cx: &App) {
-    let Some((id, future)) = cx.global::<GlobalRouter>().take_pending_future() else {
+/// Spawn the pending navigation's async guards lazily one-by-one on the
+/// foreground executor and store the `gpui::Task<()>` on `PendingNavigation` so
+/// cancelling or superseding the navigation drops the in-flight future.
+#[cfg(feature = "guard")]
+fn drive_pending_navigation_for(cx: &App, scope: RouterScope) {
+    let Some((id, work)) = with_scope_router(cx, scope, GlobalRouter::take_pending_work).flatten()
+    else {
         return;
     };
-    cx.spawn(async move |cx| {
-        let action = future.await;
-        cx.update(|cx| {
-            let result = cx.update_global::<GlobalRouter, _>(|router, cx| {
-                router.resume_pending(id, action, cx)
-            });
-            if result.as_ref().is_some_and(NavigationResult::is_pending) {
-                drive_pending_navigation(cx);
+    let task = cx.spawn(async move |cx| {
+        let mut action = work.first_future.await;
+        if matches!(action, NavigationAction::Continue) {
+            for (route, guard_idx) in work.remaining_guards {
+                let next = cx.update(|cx| {
+                    let is_current = with_scope_router(cx, scope, |r| {
+                        r.pending.as_ref().is_some_and(|p| p.id == id)
+                    })
+                    .unwrap_or(false);
+                    if !is_current {
+                        return None;
+                    }
+                    route
+                        .guards
+                        .get(guard_idx)
+                        .and_then(|guard| guard.check_async(cx, &work.request))
+                });
+                if let Some(future) = next {
+                    action = future.await;
+                    if !matches!(action, NavigationAction::Continue) {
+                        break;
+                    }
+                }
             }
-            redraw_routed_views(cx);
+        }
+        cx.update(|cx| {
+            // Skip update_global and redraw_routed_views entirely if superseded.
+            let is_current = with_scope_router(cx, scope, |r| {
+                r.pending.as_ref().is_some_and(|p| p.id == id)
+            })
+            .unwrap_or(false);
+            if !is_current {
+                debug_log!("Async guard result for superseded navigation ignored");
+                return;
+            }
+            let pending = update_scope_router(cx, scope, |router| router.pending.take()).flatten();
+            let Some(pending) = pending else {
+                return;
+            };
+            // Sync guards are re-checked on resume so state mutations that
+            // happened while awaiting async guards are respected.
+            match action {
+                NavigationAction::Continue => {
+                    let mut intent = pending.intent;
+                    intent.resumed = true;
+                    let _ =
+                        drive_navigation_intent_for(cx, scope, intent, pending.redirect_depth);
+                }
+                NavigationAction::Deny { reason } => {
+                    #[cfg(feature = "transition")]
+                    let _ = with_scope_router(cx, scope, GlobalRouter::clear_pending_transition);
+                    warn_log!(
+                        "Async guard blocked navigation to '{}': {}",
+                        pending.intent.path,
+                        reason
+                    );
+                    // Notify routed views that `is_pending()` flipped from true to false.
+                    redraw_routed_views_for(cx, scope);
+                }
+                NavigationAction::Redirect { to, .. } => {
+                    let _ = drive_navigation_intent_for(
+                        cx,
+                        scope,
+                        pending.intent.redirect(to),
+                        pending.redirect_depth + 1,
+                    );
+                }
+            }
         });
-    })
-    .detach();
+    });
+    let _ = with_scope_router(cx, scope, |r| r.attach_pending_task(id, task));
 }
 
 // ============================================================================
@@ -1687,7 +3013,7 @@ fn drive_pending_navigation(cx: &App) {
 #[allow(clippy::needless_pass_by_ref_mut)]
 mod tests {
     use super::*;
-    use gpui::{IntoElement, TestAppContext};
+    use gpui::{AppContext as _, IntoElement, ParentElement as _, TestAppContext};
 
     #[gpui::test]
     fn test_nav_push(cx: &mut TestAppContext) {
@@ -2101,5 +3427,923 @@ mod tests {
         assert_eq!(log[0], "before:/page");
         assert_eq!(log[1], "after:/page");
         drop(log);
+    }
+
+    // ========================================================================
+    // SID-1906: Component cache isolation, O(1) LRU, can_leave, exit non-resurrection
+    // ========================================================================
+
+    #[test]
+    fn test_component_cache_key_separates_routes_and_special_param_values() {
+        let mut p1 = RouteParams::new();
+        p1.insert("a".to_string(), "1&b=2".to_string());
+        let mut p2 = RouteParams::new();
+        p2.insert("a".to_string(), "1".to_string());
+        p2.insert("b".to_string(), "2".to_string());
+
+        let tid = std::any::TypeId::of::<()>();
+        let k1 = crate::route::component_cache_key(1, tid, Some(&p1));
+        let k2 = crate::route::component_cache_key(1, tid, Some(&p2));
+        assert_ne!(k1, k2, "length-prefixed param keys must not collide on &/=");
+
+        let k_route_a = crate::route::component_cache_key(1, tid, None);
+        let k_route_b = crate::route::component_cache_key(2, tid, None);
+        assert_ne!(k_route_a, k_route_b, "distinct routes sharing a path must not collide");
+    }
+
+    #[gpui::test]
+    fn test_nested_sibling_routes_same_path_isolated_and_no_cross_eviction(cx: &mut TestAppContext) {
+        use gpui::{Context, Render, Window};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SettingsPage {
+            owner: &'static str,
+        }
+        impl Render for SettingsPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div().child(self.owner)
+            }
+        }
+
+        struct Shell;
+        impl Render for Shell {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+                crate::router_view(window, cx)
+            }
+        }
+
+        let user_builds = Arc::new(AtomicUsize::new(0));
+        let org_builds = Arc::new(AtomicUsize::new(0));
+        let ub = user_builds.clone();
+        let ob = org_builds.clone();
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(
+                    Route::new("/users", |window, cx, _| {
+                        crate::render_router_outlet(window, cx, None)
+                    })
+                    .child(
+                        Route::component("settings", move || {
+                            ub.fetch_add(1, Ordering::SeqCst);
+                            SettingsPage { owner: "users" }
+                        })
+                        .keep_alive(false)
+                        .into(),
+                    ),
+                );
+                router.add_route(
+                    Route::new("/orgs", |window, cx, _| {
+                        crate::render_router_outlet(window, cx, None)
+                    })
+                    .child(
+                        Route::component("settings", move || {
+                            ob.fetch_add(1, Ordering::SeqCst);
+                            SettingsPage { owner: "orgs" }
+                        })
+                        .keep_alive(true)
+                        .into(),
+                    ),
+                );
+            });
+        });
+
+        let window = cx.add_window(|_, _| Shell);
+        cx.update(|cx| Navigator::push(cx, "/orgs/settings"));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(org_builds.load(Ordering::SeqCst), 1);
+
+        cx.update(|cx| Navigator::push(cx, "/users/settings"));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(user_builds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cx.read(|cx| cx.global::<GlobalRouter>().component_cache_len()),
+            2,
+            "sibling routes sharing path 'settings' must cache distinct entities"
+        );
+
+        // Leaving /users/settings (keep_alive=false) must NOT evict /orgs/settings (keep_alive=true).
+        cx.update(|cx| Navigator::push(cx, "/orgs/settings"));
+        assert_eq!(
+            cx.read(|cx| cx.global::<GlobalRouter>().component_cache_len()),
+            1,
+            "only /users/settings should be evicted"
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            org_builds.load(Ordering::SeqCst),
+            1,
+            "/orgs/settings entity must survive /users/settings eviction"
+        );
+    }
+
+    #[gpui::test]
+    fn test_component_lru_evicts_least_recently_used_in_o1(cx: &mut TestAppContext) {
+        use gpui::{Context, Render, Window};
+
+        struct Dummy;
+        impl Render for Dummy {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div()
+            }
+        }
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.set_component_cache_capacity(2);
+            });
+            let v1: AnyView = cx.new(|_| Dummy).into();
+            let v2: AnyView = cx.new(|_| Dummy).into();
+            let v3: AnyView = cx.new(|_| Dummy).into();
+
+            cx.update_global::<GlobalRouter, _>(|router, _| {
+                router.cache_component("a".to_string(), v1);
+                router.cache_component("b".to_string(), v2);
+                // Touch "a" so "b" becomes LRU
+                assert!(router.get_cached_component("a").is_some());
+                router.cache_component("c".to_string(), v3);
+                assert!(router.get_cached_component("a").is_some());
+                assert!(router.get_cached_component("c").is_some());
+                assert!(router.get_cached_component("b").is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    #[cfg(feature = "transition")]
+    fn test_keep_alive_false_not_resurrected_during_exit_transition(cx: &mut TestAppContext) {
+        use crate::Transition;
+        use gpui::{Context, Render, Window};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EphemeralPage;
+        impl Render for EphemeralPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div().child("ephemeral")
+            }
+        }
+
+        struct Shell {
+            outlet: gpui::Entity<crate::RouterOutlet>,
+        }
+        impl Render for Shell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div().child(self.outlet.clone())
+            }
+        }
+
+        let builds = Arc::new(AtomicUsize::new(0));
+        let b = builds.clone();
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(
+                    Route::component("/ephemeral", move || {
+                        b.fetch_add(1, Ordering::SeqCst);
+                        EphemeralPage
+                    })
+                    .keep_alive(false)
+                    .transition(Transition::fade(200)),
+                );
+                router.add_route(
+                    Route::view("/other", || gpui::div().child("other").into_any_element())
+                        .transition(Transition::fade(200)),
+                );
+            });
+            Navigator::push(cx, "/ephemeral");
+        });
+
+        let window = cx.add_window(|_, cx| Shell {
+            outlet: cx.new(|_| crate::RouterOutlet::new()),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert_eq!(cx.read(|cx| cx.global::<GlobalRouter>().component_cache_len()), 1);
+
+        // Navigate away: component evicted, transition renders exit element without resurrecting.
+        cx.update(|cx| Navigator::push(cx, "/other"));
+        assert_eq!(cx.read(|cx| cx.global::<GlobalRouter>().component_cache_len()), 0);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "exit transition must not re-create evicted keep_alive(false) component"
+        );
+        assert_eq!(
+            cx.read(|cx| cx.global::<GlobalRouter>().component_cache_len()),
+            0,
+            "exit transition must not re-insert evicted keep_alive(false) component into cache"
+        );
+    }
+
+    // ========================================================================
+    // SID-1907: Re-entrancy safety, zero update_global in render/blocked/no-op
+    // ========================================================================
+
+    #[gpui::test]
+    #[cfg(all(feature = "guard", feature = "middleware"))]
+    fn test_callbacks_can_read_global_router_without_reentrancy_panic(cx: &mut TestAppContext) {
+        use crate::{guard_fn, middleware_fn, NavigationAction, RouteLifecycle};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReadingLifecycle(Arc<AtomicUsize>);
+        impl RouteLifecycle for ReadingLifecycle {
+            fn on_enter(&self, cx: &App, _req: &NavigationRequest) -> NavigationAction {
+                assert_eq!(Navigator::current_path(cx), "/target");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                NavigationAction::Continue
+            }
+            fn on_exit(&self, cx: &App) -> NavigationAction {
+                assert_eq!(Navigator::current_path(cx), "/");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                NavigationAction::Continue
+            }
+            fn can_deactivate(&self, cx: &App) -> NavigationAction {
+                assert_eq!(Navigator::current_path(cx), "/");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                NavigationAction::Continue
+            }
+        }
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let r_guard = reads.clone();
+        let r_before = reads.clone();
+        let r_after = reads.clone();
+        let r_home = reads.clone();
+        let r_target = reads.clone();
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(
+                    Route::view("/", || gpui::div().into_any_element())
+                        .lifecycle(ReadingLifecycle(r_home)),
+                );
+                router.add_route(
+                    Route::view("/target", || gpui::div().into_any_element())
+                        .guard(guard_fn(move |cx, _| {
+                            assert_eq!(Navigator::current_path(cx), "/");
+                            r_guard.fetch_add(1, Ordering::SeqCst);
+                            NavigationAction::Continue
+                        }))
+                        .middleware(middleware_fn(
+                            move |cx, _| {
+                                assert_eq!(Navigator::current_path(cx), "/");
+                                r_before.fetch_add(1, Ordering::SeqCst);
+                            },
+                            move |cx, _| {
+                                assert_eq!(Navigator::current_path(cx), "/target");
+                                r_after.fetch_add(1, Ordering::SeqCst);
+                            },
+                        ))
+                        .lifecycle(ReadingLifecycle(r_target)),
+                );
+            });
+        });
+
+        let result = cx.update(|cx| Navigator::try_push(cx, "/target"));
+        assert!(result.is_success());
+        assert_eq!(reads.load(Ordering::SeqCst), 6);
+    }
+
+    #[gpui::test]
+    #[cfg(all(feature = "guard", feature = "transition"))]
+    fn test_no_global_notifications_on_render_blocked_or_noop_and_stale_transition_cleared(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{guard_fn, NavigationAction, Transition};
+        use gpui::{Context, Render, Window};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SimplePage;
+        impl Render for SimplePage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div().child("page")
+            }
+        }
+
+        struct Shell {
+            outlet: gpui::Entity<crate::RouterOutlet>,
+        }
+        impl Render for Shell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div().child(self.outlet.clone())
+            }
+        }
+
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let n_obs = notifications.clone();
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(Route::component("/", || SimplePage));
+                router.add_route(
+                    Route::view("/blocked", || gpui::div().into_any_element())
+                        .guard(guard_fn(|_, _| NavigationAction::deny("nope"))),
+                );
+                router.add_route(Route::view("/allowed", || gpui::div().into_any_element()));
+            });
+            cx.observe_global::<GlobalRouter>(move |_| {
+                n_obs.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+        });
+
+        let window = cx.add_window(|_, cx| Shell {
+            outlet: cx.new(|_| crate::RouterOutlet::new()),
+        });
+
+        // Rendering + caching Route::component("/") must NOT trigger update_global::<GlobalRouter>.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            notifications.load(Ordering::SeqCst),
+            0,
+            "caching a component during render must not notify GlobalRouter observers"
+        );
+
+        // No-op back() at start of history must NOT notify GlobalRouter observers.
+        let back_res = cx.update(Navigator::try_back);
+        assert!(back_res.is_none());
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+
+        // Setting next_transition + blocked navigation must NOT notify observers
+        // and MUST clear the stale pending transition.
+        cx.update(|cx| Navigator::set_next_transition(cx, Transition::fade(250)));
+        let blocked = cx.update(|cx| Navigator::try_push(cx, "/blocked"));
+        assert!(blocked.is_blocked());
+        assert_eq!(
+            notifications.load(Ordering::SeqCst),
+            0,
+            "blocked navigation must not notify GlobalRouter observers"
+        );
+        assert!(
+            !cx.read(|cx| cx.global::<GlobalRouter>().has_next_transition()),
+            "blocked navigation must clear pending transition"
+        );
+
+        // Subsequent navigation without explicit transition must NOT inherit the cleared one.
+        let ok = cx.update(|cx| Navigator::try_push(cx, "/allowed"));
+        assert!(ok.is_success());
+        assert!(cx.read(|cx| cx.global::<GlobalRouter>().active_transition_override().is_none()));
+    }
+
+    // ========================================================================
+    // SID-1908: Lifecycle pipeline consistency, delta rollback & bounded cache
+    // ========================================================================
+
+    #[gpui::test]
+    #[cfg(feature = "middleware")]
+    fn test_on_exit_redirect_and_on_enter_deny_unwind_and_paired_middleware(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{middleware_fn, NavigationAction, RouteLifecycle};
+        use std::sync::Mutex;
+
+        struct ScriptedLifecycle {
+            name: &'static str,
+            log: Arc<Mutex<Vec<String>>>,
+            enter_action: fn() -> NavigationAction,
+            exit_action: fn() -> NavigationAction,
+        }
+        impl RouteLifecycle for ScriptedLifecycle {
+            fn on_enter(&self, _: &App, _: &NavigationRequest) -> NavigationAction {
+                self.log.lock().unwrap().push(format!("enter:{}", self.name));
+                (self.enter_action)()
+            }
+            fn on_exit(&self, _: &App) -> NavigationAction {
+                self.log.lock().unwrap().push(format!("exit:{}", self.name));
+                (self.exit_action)()
+            }
+            fn can_deactivate(&self, _: &App) -> NavigationAction {
+                NavigationAction::Continue
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l1 = log.clone();
+        let l2 = log.clone();
+        let l3 = log.clone();
+        let l4 = log.clone();
+        let l_before = log.clone();
+        let l_after = log.clone();
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(
+                    Route::view("/", || gpui::div().into_any_element()).lifecycle(
+                        ScriptedLifecycle {
+                            name: "home",
+                            log: l1,
+                            enter_action: || NavigationAction::Continue,
+                            exit_action: || NavigationAction::Continue,
+                        },
+                    ),
+                );
+                router.add_route(
+                    Route::view("/exit-redir", || gpui::div().into_any_element()).lifecycle(
+                        ScriptedLifecycle {
+                            name: "exit-redir",
+                            log: l2,
+                            enter_action: || NavigationAction::Continue,
+                            exit_action: || NavigationAction::redirect("/landed"),
+                        },
+                    ),
+                );
+                router.add_route(Route::view("/landed", || gpui::div().into_any_element()));
+                router.add_route(
+                    Route::view("/parent", || gpui::div().into_any_element())
+                        .lifecycle(ScriptedLifecycle {
+                            name: "parent",
+                            log: l3,
+                            enter_action: || NavigationAction::Continue,
+                            exit_action: || NavigationAction::Continue,
+                        })
+                        .middleware(middleware_fn(
+                            move |_, req| l_before.lock().unwrap().push(format!("before:{}", req.to)),
+                            move |_, req| l_after.lock().unwrap().push(format!("after:{}", req.to)),
+                        ))
+                        .child(
+                            Route::view("deny", || gpui::div().into_any_element())
+                                .lifecycle(ScriptedLifecycle {
+                                    name: "deny",
+                                    log: l4,
+                                    enter_action: || NavigationAction::deny("denied child"),
+                                    exit_action: || NavigationAction::Continue,
+                                })
+                                .into(),
+                        ),
+                );
+            });
+        });
+
+        // 1. on_enter deny on child must unwind parent's on_enter, re-enter home,
+        //    roll back history, AND run paired after_navigation!
+        let res = cx.update(|cx| Navigator::try_push(cx, "/parent/deny"));
+        assert!(res.is_blocked());
+        assert_eq!(cx.read(Navigator::current_path), "/");
+        assert!(!cx.read(Navigator::can_go_back));
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "exit:home",
+                "before:/parent/deny",
+                "enter:parent",
+                "enter:deny",
+                "exit:parent",
+                "enter:home",
+                "after:/parent/deny",
+            ]
+        );
+
+        // 2. on_exit Redirect must redirect cleanly without looping.
+        log.lock().unwrap().clear();
+        cx.update(|cx| Navigator::push(cx, "/exit-redir"));
+        let res = cx.update(|cx| Navigator::try_push(cx, "/"));
+        assert!(res.is_success());
+        assert_eq!(cx.read(Navigator::current_path), "/landed");
+    }
+
+    #[gpui::test]
+    fn test_on_enter_redirect_on_back_preserves_history_slot_and_evicts_non_keep_alive(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{NavigationAction, RouteLifecycle};
+        use gpui::{Context, Render, Window};
+
+        struct RedirectOnEnter;
+        impl RouteLifecycle for RedirectOnEnter {
+            fn on_enter(&self, _: &App, _: &NavigationRequest) -> NavigationAction {
+                NavigationAction::redirect("/fallback")
+            }
+            fn on_exit(&self, _: &App) -> NavigationAction {
+                NavigationAction::Continue
+            }
+            fn can_deactivate(&self, _: &App) -> NavigationAction {
+                NavigationAction::Continue
+            }
+        }
+
+        struct Ephemeral;
+        impl Render for Ephemeral {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div().child("ephemeral")
+            }
+        }
+        struct Shell;
+        impl Render for Shell {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+                crate::router_view(window, cx)
+            }
+        }
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(Route::view("/", || gpui::div().into_any_element()));
+                router.add_route(
+                    Route::view("/a", || gpui::div().into_any_element())
+                        .lifecycle(RedirectOnEnter),
+                );
+                router.add_route(Route::component("/b", || Ephemeral).keep_alive(false));
+                router.add_route(Route::view("/fallback", || gpui::div().into_any_element()));
+            });
+            // Seed history: "/" -> "/a" (bypassing on_enter via restore) -> "/b"
+            let snap = crate::HistorySnapshot {
+                entries: vec![
+                    HistoryEntry::new("/".into()),
+                    HistoryEntry::new("/a".into()),
+                    HistoryEntry::new("/b".into()),
+                ],
+                current: 2,
+            };
+            cx.update_global::<GlobalRouter, _>(|r, _| {
+                assert!(r.restore_history(snap));
+            });
+        });
+
+        let window = cx.add_window(|_, _| Shell);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(cx.read(|cx| cx.global::<GlobalRouter>().component_cache_len()), 1);
+
+        // Going back to "/a" triggers on_enter Redirect("/fallback"):
+        // History must roll back from "/a" to "/b" before pushing "/fallback",
+        // preserving "/a" in history slot 1 and "/b" in slot 2, AND evicting "/b"!
+        let res = cx.update(Navigator::try_back);
+        assert!(res.is_some_and(|r| r.is_success()));
+        assert_eq!(cx.read(Navigator::current_path), "/fallback");
+        let paths: Vec<String> = cx.read(|cx| {
+            cx.global::<GlobalRouter>()
+                .state()
+                .history()
+                .entries()
+                .iter()
+                .map(|e| e.path.clone())
+                .collect()
+        });
+        assert_eq!(paths, vec!["/", "/a", "/b", "/fallback"]);
+        assert_eq!(
+            cx.read(|cx| cx.global::<GlobalRouter>().component_cache_len()),
+            0,
+            "departing keep_alive(false) route '/b' must be evicted on on_enter redirect"
+        );
+    }
+
+    #[test]
+    fn test_router_state_match_cache_is_bounded() {
+        let mut state = RouterState::new();
+        state.add_route(Route::view("/items/:id", || gpui::div().into_any_element()));
+        for i in 0..400 {
+            state.replace(format!("/items/{i}"));
+            let m = state.current_match().expect("should match");
+            assert_eq!(m.params.get("id").map(String::as_str), Some(i.to_string().as_str()));
+        }
+        // Cache stayed bounded (never grew to 400).
+        let snap_len = state.cache_len();
+        assert!(snap_len <= 256, "cache grew past cap: {snap_len}");
+    }
+
+    // ========================================================================
+    // SID-1910: Guard order (parent before child), async task cancel & laziness
+    // ========================================================================
+
+    #[gpui::test]
+    #[cfg(feature = "guard")]
+    fn test_parent_guard_runs_before_higher_priority_child_guard(cx: &mut TestAppContext) {
+        use crate::{AuthGuard, NavigationAction, RouteGuard};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct HighPriorityChildGuard(Arc<AtomicBool>);
+        impl RouteGuard for HighPriorityChildGuard {
+            fn check(&self, _: &App, _: &NavigationRequest) -> NavigationAction {
+                self.0.store(true, Ordering::SeqCst);
+                NavigationAction::Continue
+            }
+            fn priority(&self) -> i32 {
+                999 // Higher than AuthGuard (100), but on a child route!
+            }
+        }
+
+        let child_ran = Arc::new(AtomicBool::new(false));
+        let child_flag = child_ran.clone();
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(Route::view("/", || gpui::div().into_any_element()));
+                router.add_route(Route::view("/login", || gpui::div().into_any_element()));
+                router.add_route(
+                    Route::view("/dashboard", || gpui::div().into_any_element())
+                        .guard(AuthGuard::new(|_| false, "/login"))
+                        .child(
+                            Route::view("secret", || gpui::div().into_any_element())
+                                .guard(HighPriorityChildGuard(child_flag))
+                                .into(),
+                        ),
+                );
+            });
+        });
+
+        let res = cx.update(|cx| Navigator::try_push(cx, "/dashboard/secret"));
+        assert!(res.is_success());
+        assert_eq!(cx.read(Navigator::current_path), "/login");
+        assert!(
+            !child_ran.load(Ordering::SeqCst),
+            "parent AuthGuard must run before child guard regardless of child priority"
+        );
+    }
+
+    #[gpui::test]
+    #[cfg(feature = "guard")]
+    fn test_async_guard_cancellation_drops_future_and_runs_lazily(cx: &mut TestAppContext) {
+        use crate::{async_guard_fn, NavigationAction};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct DropWatch(Arc<AtomicBool>);
+        impl Drop for DropWatch {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_in_fut = dropped.clone();
+        let second_started = Arc::new(AtomicUsize::new(0));
+        let second_flag = second_started.clone();
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(Route::view("/", || gpui::div().into_any_element()));
+                router.add_route(Route::view("/other", || gpui::div().into_any_element()));
+                // Route with a pending async guard that never resolves on its own
+                router.add_route(
+                    Route::view("/slow", || gpui::div().into_any_element()).guard(
+                        async_guard_fn(move |_, _| {
+                            let guard_drop = DropWatch(dropped_in_fut.clone());
+                            async move {
+                                let _keep = guard_drop;
+                                std::future::pending::<()>().await;
+                                NavigationAction::Continue
+                            }
+                        }),
+                    ),
+                );
+                // Route with two async guards: first denies immediately, second must NEVER start
+                router.add_route(
+                    Route::view("/lazy", || gpui::div().into_any_element())
+                        .guard(async_guard_fn(|_, _| async {
+                            NavigationAction::deny("first failed")
+                        }))
+                        .guard(async_guard_fn(move |_, _| {
+                            second_flag.fetch_add(1, Ordering::SeqCst);
+                            async { NavigationAction::Continue }
+                        })),
+                );
+            });
+        });
+
+        // 1. Start slow async navigation, then supersede with /other -> future must be dropped!
+        let res = cx.update(|cx| Navigator::try_push(cx, "/slow"));
+        assert!(res.is_pending());
+        assert!(!dropped.load(Ordering::SeqCst));
+        cx.update(|cx| Navigator::push(cx, "/other"));
+        cx.run_until_parked();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "cancelling/superseding a pending navigation must drop its spawned Task and future"
+        );
+
+        // 2. Lazy sequential execution: first async guard denies -> second check_async never runs.
+        let res = cx.update(|cx| Navigator::try_push(cx, "/lazy"));
+        assert!(res.is_pending());
+        cx.run_until_parked();
+        assert_eq!(cx.read(Navigator::current_path), "/other");
+        assert_eq!(
+            second_started.load(Ordering::SeqCst),
+            0,
+            "second async guard must not be invoked when the first async guard denies"
+        );
+    }
+
+    #[gpui::test]
+    fn test_multi_window_routers_and_component_caches_are_isolated(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        struct EditorPage {
+            id_log: Arc<Mutex<Vec<(gpui::WindowId, gpui::EntityId)>>>,
+            focus: gpui::FocusHandle,
+            recorded: bool,
+        }
+
+        impl gpui::Render for EditorPage {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<'_, Self>,
+            ) -> impl IntoElement {
+                if !self.recorded {
+                    self.recorded = true;
+                    self.id_log
+                        .lock()
+                        .unwrap()
+                        .push((window.window_handle().window_id(), cx.entity_id()));
+                }
+                let _ = &self.focus;
+                gpui::div().child("editor")
+            }
+        }
+
+        struct WindowShell;
+        impl gpui::Render for WindowShell {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<'_, Self>,
+            ) -> impl IntoElement {
+                crate::widgets::router_view(window, cx)
+            }
+        }
+
+        // Before any router is initialized, fallible APIs return None instead of panicking
+        assert_eq!(cx.read(Navigator::try_current_path), None);
+        assert!(cx.read(|cx| try_router(cx).is_none()));
+        assert!(Route::try_new("//invalid", |_, _, _| gpui::div().into_any_element()).is_err());
+        assert!(Route::try_view("/valid", || gpui::div().into_any_element()).is_ok());
+
+        let log_a = Arc::new(Mutex::new(Vec::new()));
+        let log_b = Arc::new(Mutex::new(Vec::new()));
+
+        let win_a = cx.add_window(|_, _| WindowShell);
+        let win_b = cx.add_window(|_, _| WindowShell);
+        let wid_a = win_a.window_id();
+        let wid_b = win_b.window_id();
+        assert_ne!(wid_a, wid_b);
+
+        let log_a_clone = Arc::clone(&log_a);
+        let log_b_clone = Arc::clone(&log_b);
+        cx.update(|cx| {
+            init_router_for_window(wid_a, cx, |router| {
+                router.add_route(Route::view("/", || gpui::div().child("home-a").into_any_element()));
+                router.add_route(Route::component_with_context(
+                    "/editor",
+                    move |_window, cx| EditorPage {
+                        id_log: Arc::clone(&log_a_clone),
+                        focus: cx.focus_handle(),
+                        recorded: false,
+                    },
+                ));
+                router.add_route(Route::view("/a-only", || gpui::div().into_any_element()));
+            });
+            init_router_for_window(wid_b, cx, |router| {
+                router.add_route(Route::view("/", || gpui::div().child("home-b").into_any_element()));
+                router.add_route(Route::component_with_context(
+                    "/editor",
+                    move |_window, cx| EditorPage {
+                        id_log: Arc::clone(&log_b_clone),
+                        focus: cx.focus_handle(),
+                        recorded: false,
+                    },
+                ));
+                router.add_route(Route::view("/b-only", || gpui::div().into_any_element()));
+            });
+        });
+
+        // Navigate Window A and Window B independently
+        cx.update(|cx| {
+            let _ = Navigator::of_window(wid_a, cx)
+                .push("/editor")
+                .push("/a-only");
+            Navigator::push_for_window(wid_b, cx, "/editor");
+        });
+
+        assert_eq!(
+            cx.read(|cx| Navigator::current_path_for_window(wid_a, cx)),
+            Some("/a-only".to_string())
+        );
+        assert_eq!(
+            cx.read(|cx| Navigator::current_path_for_window(wid_b, cx)),
+            Some("/editor".to_string())
+        );
+
+        // Going back in Window A moves A to /editor without affecting Window B's history
+        cx.update(|cx| Navigator::back_for_window(wid_a, cx));
+        assert_eq!(
+            cx.read(|cx| Navigator::current_path_for_window(wid_a, cx)),
+            Some("/editor".to_string())
+        );
+        assert!(cx.read(|cx| Navigator::can_go_forward_for_window(wid_a, cx)));
+        assert!(!cx.read(|cx| Navigator::can_go_forward_for_window(wid_b, cx)));
+
+        // Draw both windows on "/editor": each must get its own distinct EntityId & FocusHandle
+        let _ = cx.update_window(win_a.into(), |_, window, cx| window.draw(cx).clear(cx));
+        let _ = cx.update_window(win_b.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        let ids_a = log_a.lock().unwrap().clone();
+        let ids_b = log_b.lock().unwrap().clone();
+        assert_eq!(ids_a.len(), 1);
+        assert_eq!(ids_b.len(), 1);
+        assert_eq!(ids_a[0].0, wid_a);
+        assert_eq!(ids_b[0].0, wid_b);
+        assert_ne!(
+            ids_a[0].1, ids_b[0].1,
+            "windows must never share cached component entities or FocusHandles"
+        );
+
+        // Interleaved outlet depth tracking across windows stays isolated
+        crate::resolve::reset_outlet_depth_in(wid_a);
+        crate::resolve::reset_outlet_depth_in(wid_b);
+        assert_eq!(crate::resolve::enter_outlet_in(wid_a), 0);
+        assert_eq!(crate::resolve::enter_outlet_in(wid_a), 1);
+        assert_eq!(crate::resolve::enter_outlet_in(wid_b), 0);
+        assert_eq!(crate::resolve::current_parent_depth_in(wid_a), Some(1));
+        assert_eq!(crate::resolve::current_parent_depth_in(wid_b), Some(0));
+
+        // Cleanup removes Window B's router without touching Window A
+        let removed = cx.update(|cx| remove_window_router(wid_b, cx));
+        assert!(removed.is_some());
+        assert_eq!(
+            cx.read(|cx| Navigator::current_path_for_window(wid_a, cx)),
+            Some("/editor".to_string())
+        );
+        assert_eq!(
+            cx.read(|cx| Navigator::current_path_for_window(wid_b, cx)),
+            None
+        );
+    }
+
+    #[gpui::test]
+    fn test_shared_global_router_still_isolates_component_cache_per_window(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        struct SharedRoutePage {
+            seen: Arc<Mutex<Vec<(gpui::WindowId, gpui::EntityId)>>>,
+            recorded: bool,
+        }
+        impl gpui::Render for SharedRoutePage {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<'_, Self>,
+            ) -> impl IntoElement {
+                if !self.recorded {
+                    self.recorded = true;
+                    self.seen
+                        .lock()
+                        .unwrap()
+                        .push((window.window_handle().window_id(), cx.entity_id()));
+                }
+                gpui::div()
+            }
+        }
+        struct Shell;
+        impl gpui::Render for Shell {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<'_, Self>,
+            ) -> impl IntoElement {
+                crate::widgets::router_view(window, cx)
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(Route::component("/", move || SharedRoutePage {
+                    seen: Arc::clone(&seen_clone),
+                    recorded: false,
+                }));
+            });
+        });
+
+        let w1 = cx.add_window(|_, _| Shell);
+        let w2 = cx.add_window(|_, _| Shell);
+        let _ = cx.update_window(w1.into(), |_, window, cx| window.draw(cx).clear(cx));
+        let _ = cx.update_window(w2.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        let entries = seen.lock().unwrap().clone();
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].0, entries[1].0);
+        assert_ne!(
+            entries[0].1, entries[1].1,
+            "even under a shared GlobalRouter, component_cache must be partitioned by WindowId"
+        );
     }
 }

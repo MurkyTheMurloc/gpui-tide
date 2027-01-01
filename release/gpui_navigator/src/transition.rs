@@ -324,8 +324,11 @@ impl Transition {
     }
 
     /// The enter and exit layer styles used to animate this transition, or
-    /// `None` for [`Transition::None`].
+    /// `None` for [`Transition::None`] or zero-duration transitions.
     pub(crate) fn styles(&self) -> Option<(LayerStyle, LayerStyle)> {
+        if self.duration().is_zero() {
+            return None;
+        }
         let slide = |direction: SlideDirection| -> (LayerStyle, LayerStyle) {
             // Enter starts one full width/height away, exit ends one away on
             // the other side.

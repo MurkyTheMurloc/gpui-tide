@@ -163,6 +163,22 @@ impl Default for HistoryState {
     }
 }
 
+/// Lightweight undo delta for a single [`History`] mutation, avoiding a full
+/// deep clone of the history stack for lifecycle `on_enter` rollbacks.
+#[derive(Debug)]
+pub(crate) enum HistoryUndo {
+    Push {
+        prev_current: usize,
+        truncated: Vec<HistoryEntry>,
+        drained_front: Vec<HistoryEntry>,
+    },
+    Replace {
+        index: usize,
+        previous: HistoryEntry,
+    },
+    Cursor(usize),
+}
+
 /// Navigation history stack with configurable size limit.
 ///
 /// Follows browser-like semantics: pushing a new entry truncates any forward
@@ -314,6 +330,108 @@ impl History {
         }
     }
 
+    /// Push a new entry and return both the event and a minimal undo delta.
+    pub(crate) fn push_undoable(
+        &mut self,
+        path: String,
+        state: Option<HistoryState>,
+    ) -> (RouteChangeEvent, HistoryUndo) {
+        let from = Some(self.current_path().to_string());
+        let prev_current = self.current;
+        let truncated = self.entries.split_off(self.current + 1);
+        let entry = match state {
+            Some(state) => HistoryEntry::with_state(path.clone(), state),
+            None => HistoryEntry::new(path.clone()),
+        };
+        self.entries.push(entry);
+        self.current += 1;
+
+        let drained_front = if self.max_size > 0 && self.entries.len() > self.max_size {
+            let excess = self.entries.len() - self.max_size;
+            self.current = self.current.saturating_sub(excess);
+            self.entries.drain(0..excess).collect()
+        } else {
+            Vec::new()
+        };
+
+        let event = RouteChangeEvent {
+            from,
+            to: path,
+            direction: NavigationDirection::Forward,
+        };
+        let undo = HistoryUndo::Push {
+            prev_current,
+            truncated,
+            drained_front,
+        };
+        (event, undo)
+    }
+
+    /// Replace the current entry and return both the event and an O(1) undo delta.
+    pub(crate) fn replace_undoable(
+        &mut self,
+        path: String,
+        state: Option<HistoryState>,
+    ) -> (RouteChangeEvent, HistoryUndo) {
+        let from = Some(self.current_path().to_string());
+        let index = self.current;
+        let entry = match state {
+            Some(state) => HistoryEntry::with_state(path.clone(), state),
+            None => HistoryEntry::new(path.clone()),
+        };
+        let previous = std::mem::replace(&mut self.entries[index], entry);
+        let event = RouteChangeEvent {
+            from,
+            to: path,
+            direction: NavigationDirection::Replace,
+        };
+        (event, HistoryUndo::Replace { index, previous })
+    }
+
+    /// Move one step back and return the event plus an O(1) cursor undo delta.
+    pub(crate) fn back_undoable(&mut self) -> Option<(RouteChangeEvent, HistoryUndo)> {
+        let prev_current = self.current;
+        let event = self.back()?;
+        Some((event, HistoryUndo::Cursor(prev_current)))
+    }
+
+    /// Move one step forward and return the event plus an O(1) cursor undo delta.
+    pub(crate) fn forward_undoable(&mut self) -> Option<(RouteChangeEvent, HistoryUndo)> {
+        let prev_current = self.current;
+        let event = self.forward()?;
+        Some((event, HistoryUndo::Cursor(prev_current)))
+    }
+
+    /// Roll back a mutation previously produced by `*_undoable`.
+    pub(crate) fn apply_undo(&mut self, undo: HistoryUndo) {
+        match undo {
+            HistoryUndo::Push {
+                prev_current,
+                truncated,
+                drained_front,
+            } => {
+                if !drained_front.is_empty() {
+                    let mut restored = drained_front;
+                    restored.append(&mut self.entries);
+                    self.entries = restored;
+                }
+                self.entries.pop();
+                self.entries.extend(truncated);
+                self.current = prev_current;
+            }
+            HistoryUndo::Replace { index, previous } => {
+                if index < self.entries.len() {
+                    self.entries[index] = previous;
+                }
+            }
+            HistoryUndo::Cursor(prev_current) => {
+                if prev_current < self.entries.len() {
+                    self.current = prev_current;
+                }
+            }
+        }
+    }
+
     /// Return `true` if [`back`](Self::back) would succeed.
     #[must_use]
     pub const fn can_go_back(&self) -> bool {
@@ -379,12 +497,30 @@ impl History {
 
     /// Restore history from a previously saved set of entries and cursor position.
     ///
+    /// Enforces `max_size` when configured, trimming oldest entries before
+    /// `current` first and excess forward entries thereafter so `current`
+    /// remains valid and points to the restored cursor entry.
+    ///
     /// No-op if `entries` is empty or `current >= entries.len()`.
-    pub fn restore(&mut self, entries: Vec<HistoryEntry>, current: usize) {
-        if !entries.is_empty() && current < entries.len() {
-            self.entries = entries;
-            self.current = current;
+    pub fn restore(&mut self, mut entries: Vec<HistoryEntry>, mut current: usize) {
+        if entries.is_empty() || current >= entries.len() {
+            return;
         }
+
+        if self.max_size > 0 && entries.len() > self.max_size {
+            let excess = entries.len() - self.max_size;
+            let drop_front = excess.min(current);
+            if drop_front > 0 {
+                entries.drain(0..drop_front);
+                current -= drop_front;
+            }
+            if entries.len() > self.max_size {
+                entries.truncate(self.max_size);
+            }
+        }
+
+        self.entries = entries;
+        self.current = current;
     }
 
     /// Enforce maximum size limit
@@ -543,6 +679,44 @@ mod tests {
         assert_eq!(history.current_path(), "/page1");
         assert!(history.can_go_back());
         assert!(history.can_go_forward());
+    }
+
+    #[test]
+    fn test_history_restore_enforces_max_size_and_preserves_cursor() {
+        let make_entries = || {
+            vec![
+                HistoryEntry::new("/0".to_string()),
+                HistoryEntry::new("/1".to_string()),
+                HistoryEntry::new("/2".to_string()),
+                HistoryEntry::new("/3".to_string()),
+                HistoryEntry::new("/4".to_string()),
+            ]
+        };
+
+        // Cursor near the end: drops oldest entries before cursor
+        let mut h = History::with_max_size("/".to_string(), 3);
+        h.restore(make_entries(), 3);
+        assert_eq!(h.len(), 3);
+        assert_eq!(h.current_index(), 1);
+        assert_eq!(h.current_path(), "/3");
+        assert_eq!(h.entries()[0].path, "/2");
+        assert_eq!(h.entries()[2].path, "/4");
+
+        // Cursor near the front: drops oldest up to cursor, then trims forward entries
+        let mut h2 = History::with_max_size("/".to_string(), 3);
+        h2.restore(make_entries(), 1);
+        assert_eq!(h2.len(), 3);
+        assert_eq!(h2.current_index(), 0);
+        assert_eq!(h2.current_path(), "/1");
+        assert_eq!(h2.entries()[1].path, "/2");
+        assert_eq!(h2.entries()[2].path, "/3");
+
+        // Cursor at 0: keeps first max_size entries with cursor still at 0
+        let mut h3 = History::with_max_size("/".to_string(), 3);
+        h3.restore(make_entries(), 0);
+        assert_eq!(h3.len(), 3);
+        assert_eq!(h3.current_index(), 0);
+        assert_eq!(h3.current_path(), "/0");
     }
 
     #[test]
