@@ -130,6 +130,11 @@ impl SceneGlobals {
     pub(crate) fn bind_group(&self, index: usize) -> &wgpu::BindGroup {
         &self.bind_groups[index]
     }
+
+    /// Number of uniform-buffer slots currently allocated for per-scene globals.
+    pub(crate) fn capacity(&self) -> usize {
+        self.bind_groups.len()
+    }
 }
 
 /// Depth attachments by size, kept while frames use them.

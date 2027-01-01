@@ -2071,6 +2071,7 @@ impl WgpuRenderer {
             &mut core.fast_frame.atlas_evictor,
             &self.atlas,
             scene,
+            core.fast_frame.globals.capacity(),
         );
 
         gpui::frame_stats::record(gpui::frame_stats::Phase::Encode, encode_start);
