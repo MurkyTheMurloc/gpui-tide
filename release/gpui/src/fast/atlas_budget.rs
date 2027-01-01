@@ -1,3 +1,4 @@
+// Modified by Longbridge for gpui-fast.
 //! LRU/generation eviction for glyph and SVG tiles in [`AtlasState`], plus a cap
 //! on `TextSystem::raster_bounds`.
 //!

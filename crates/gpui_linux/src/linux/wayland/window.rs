@@ -2245,6 +2245,7 @@ impl PlatformWindow for WaylandWindow {
                     let callback = state.surface.frame(&state.globals.qh, state.surface.id());
                     state.pending_frame_callback = Some(callback);
                 }
+                crate::fast::presentation::request_feedback(&state.globals.fast_presentation, &state.globals.qh, &state.surface);
                 let presented = renderer.draw(scene);
                 state.awaiting_frame_callback |= presented;
                 presented

@@ -501,6 +501,91 @@ pub(crate) fn capture(
     Some(Rc::new(stretch))
 }
 
+/// A checkpoint of the accessibility builder before prepainting a virtual list
+/// row, so the row's stretch can be captured and rolled back until the list
+/// emits only its viewport-visible rows in order.
+#[derive(Clone, Copy)]
+pub(crate) struct A11yCheckpoint {
+    all_nodes_len: usize,
+    ops_len: usize,
+    parent_children_len: usize,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
+}
+
+/// Captures a checkpoint before prepainting a virtual list row when
+/// accessibility is active.
+pub(crate) fn checkpoint(window: &Window) -> Option<A11yCheckpoint> {
+    if !window.a11y.is_active() {
+        return None;
+    }
+    let builder = &window.a11y.nodes;
+    Some(A11yCheckpoint {
+        all_nodes_len: builder.all_nodes.len(),
+        ops_len: builder.fast.ops.len(),
+        parent_children_len: builder
+            .nodes_stack
+            .last()
+            .map_or(0, |node| node.children().len()),
+        focus: builder.focus,
+        active_descendant: builder.active_descendant,
+    })
+}
+
+/// Captures what prepainting a virtual list row emitted over `range`, then
+/// rolls the frame's accessibility builder back to `cp` so overscan rows do
+/// not leak into the tree and visible rows can be replayed in ascending order.
+pub(crate) fn capture_and_rollback(
+    window: &mut Window,
+    range: &Range<PrepaintStateIndex>,
+    cp: Option<A11yCheckpoint>,
+) -> Option<Rc<A11yStretch>> {
+    let stretch = capture(window, range);
+    let Some(cp) = cp else {
+        return stretch;
+    };
+    let a11y = &mut window.a11y;
+    let ops = &a11y.nodes.fast.ops[cp.ops_len..];
+    for op in ops {
+        match *op {
+            Op::Push(id) => {
+                a11y.nodes.seen_ids.remove(&id);
+                a11y.node_bounds.remove(&id);
+                a11y.focus_ids.remove(&id);
+                #[cfg(debug_assertions)]
+                a11y.nodes.node_info.remove(&id);
+            }
+            Op::Leaf(at) => {
+                if let Some((id, _)) = a11y.nodes.all_nodes.get(at) {
+                    a11y.nodes.seen_ids.remove(id);
+                    a11y.node_bounds.remove(id);
+                    a11y.focus_ids.remove(id);
+                    #[cfg(debug_assertions)]
+                    a11y.nodes.node_info.remove(id);
+                }
+            }
+            Op::Focusable(id, _) => {
+                a11y.focus_ids.remove(&id);
+            }
+            Op::Pop(..) | Op::ActiveDescendant(_) => {}
+        }
+    }
+    a11y.nodes.all_nodes.truncate(cp.all_nodes_len);
+    a11y.nodes.fast.ops.truncate(cp.ops_len);
+    if let Some(parent) = a11y.nodes.nodes_stack.last_mut()
+        && parent.children().len() > cp.parent_children_len
+    {
+        // Always use `set_children` rather than `clear_children`: accesskit 0.24's
+        // `clear_children` stores `PropertyValue::None` while keeping the property index
+        // slot, causing subsequent `push_child` calls on that node to be silently ignored.
+        let kept = parent.children()[..cp.parent_children_len].to_vec();
+        parent.set_children(kept);
+    }
+    a11y.nodes.focus = cp.focus;
+    a11y.nodes.active_descendant = cp.active_descendant;
+    stretch
+}
+
 /// Does again what `stretch` kept, its nodes moved by `delta`, if
 /// accessibility is active.
 pub(crate) fn carry(window: &mut Window, stretch: Option<&A11yStretch>, delta: Point<Pixels>) {
