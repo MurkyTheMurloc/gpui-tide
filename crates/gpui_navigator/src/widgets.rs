@@ -284,22 +284,9 @@ impl Render for RouterOutlet {
             d
         };
 
-        // Take the one-shot transition override before the immutable borrow.
-        // Split into two statements to avoid overlapping borrows on `cx`.
-        // Only touch the global when there is something to take: updating it
-        // notifies every `observe_global::<GlobalRouter>` observer.
-        #[cfg(feature = "transition")]
-        let has_override = cx
-            .try_global::<GlobalRouter>()
-            .is_some_and(GlobalRouter::has_next_transition);
-        #[cfg(feature = "transition")]
-        let global_override: Option<Transition> = if has_override {
-            cx.update_global::<GlobalRouter, _>(|router, _| router.take_next_transition())
-        } else {
-            None
-        };
-
-        // Extract data from router, then drop the borrow
+        // Extract data from router without mutating the global during render
+        // (writing a global in render marks every `observe_global::<GlobalRouter>`
+        // observer dirty under retained-mode GPUI).
         let resolved = {
             let router = cx.try_global::<GlobalRouter>();
 
@@ -327,11 +314,12 @@ impl Render for RouterOutlet {
                 entry.params.len()
             );
 
-            // Priority: GlobalRouter override > TransitionConfig override_next > route default
+            // Priority: GlobalRouter override for this change > TransitionConfig override_next > route default
             #[cfg(feature = "transition")]
             let transition = {
-                let transition =
-                    global_override.unwrap_or_else(|| entry.route.transition.active().clone());
+                let transition = router
+                    .active_transition_override()
+                    .unwrap_or_else(|| entry.route.transition.active().clone());
                 Some(if router.is_navigating_back() {
                     transition.reversed()
                 } else {
@@ -458,6 +446,7 @@ fn render_with_transition(
 ///
 /// - `name`: `None` for default outlet, `Some("sidebar")` for named outlet
 pub fn render_router_outlet(window: &mut Window, cx: &mut App, name: Option<&str>) -> AnyElement {
+    crate::context::note_routed_view(window.current_view());
     // Named outlet: resolve separately (no enter/exit)
     if let Some(name) = name {
         // Read-only, as in `RouterOutlet::render_named`.
@@ -701,6 +690,7 @@ impl RouterLink {
     /// Build the link element with the given context
     #[must_use]
     pub fn build<V: 'static>(self, cx: &Context<'_, V>) -> Div {
+        crate::context::note_routed_view(cx.entity_id());
         let path = self.path.clone();
         let current_path = Navigator::current_path(cx);
         let is_active = is_link_active(&current_path, &path, self.active_match);
