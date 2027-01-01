@@ -47,7 +47,8 @@ use crate::matcher;
 use crate::nested::trim_slashes;
 use crate::route::Route;
 use crate::{debug_log, trace_log, warn_log, RouteParams};
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 // ============================================================================
@@ -102,13 +103,49 @@ use std::sync::Arc;
 // ```
 
 thread_local! {
-    /// Depth of the parent outlet that last called `route.build()`.
-    /// `None` means no parent → next outlet is root (depth 0).
-    /// `Some(d)` means parent is at depth `d` → next outlet is at `d + 1`.
+    /// Depth of the parent outlet that last called `route.build()`, scoped by
+    /// `Option<gpui::WindowId>` so interleaved renders across multiple windows
+    /// never overwrite each other's outlet depth.
     ///
-    /// Used ONLY for initial depth discovery when an outlet first renders.
-    /// After that, outlets store their depth in their own field.
-    static PARENT_DEPTH: Cell<Option<usize>> = const { Cell::new(None) };
+    /// `None` key is used by legacy windowless helpers (`enter_outlet`, etc.).
+    static PARENT_DEPTH: RefCell<HashMap<Option<gpui::WindowId>, Option<usize>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn enter_outlet_keyed(key: Option<gpui::WindowId>) -> usize {
+    PARENT_DEPTH.with(|map| {
+        let mut map = map.borrow_mut();
+        let parent = map.get(&key).copied().flatten();
+        let my_depth = parent.map_or(0, |d| d + 1);
+        map.insert(key, Some(my_depth));
+        my_depth
+    })
+}
+
+fn set_parent_depth_keyed(key: Option<gpui::WindowId>, depth: usize) {
+    PARENT_DEPTH.with(|map| {
+        map.borrow_mut().insert(key, Some(depth));
+    });
+}
+
+fn reset_outlet_depth_keyed(key: Option<gpui::WindowId>) {
+    PARENT_DEPTH.with(|map| {
+        map.borrow_mut().insert(key, None);
+    });
+}
+
+fn current_outlet_depth_keyed(key: Option<gpui::WindowId>) -> usize {
+    PARENT_DEPTH.with(|map| {
+        map.borrow()
+            .get(&key)
+            .copied()
+            .flatten()
+            .map_or(0, |d| d + 1)
+    })
+}
+
+fn current_parent_depth_keyed(key: Option<gpui::WindowId>) -> Option<usize> {
+    PARENT_DEPTH.with(|map| map.borrow().get(&key).copied().flatten())
 }
 
 /// Discover the depth for a NEW outlet rendering for the first time.
@@ -124,14 +161,12 @@ thread_local! {
 /// This should only be called ONCE per outlet (on first render).
 /// After that, use `set_parent_depth()` with the saved depth.
 pub fn enter_outlet() -> usize {
-    let parent = PARENT_DEPTH.with(Cell::get);
+    enter_outlet_keyed(None)
+}
 
-    let my_depth = parent.map_or(0, |d| d + 1);
-
-    // Set for children rendered inside our builder
-    PARENT_DEPTH.with(|p| p.set(Some(my_depth)));
-
-    my_depth
+/// Window-scoped variant of [`enter_outlet`] that isolates depth tracking per window.
+pub fn enter_outlet_in(window_id: gpui::WindowId) -> usize {
+    enter_outlet_keyed(Some(window_id))
 }
 
 /// Set `PARENT_DEPTH` to `depth` so child outlets see the correct parent.
@@ -140,7 +175,12 @@ pub fn enter_outlet() -> usize {
 /// This ensures that child outlets created via `enter_outlet()` or
 /// rendered as deferred Entity components get `depth + 1`.
 pub fn set_parent_depth(depth: usize) {
-    PARENT_DEPTH.with(|p| p.set(Some(depth)));
+    set_parent_depth_keyed(None, depth);
+}
+
+/// Window-scoped variant of [`set_parent_depth`].
+pub fn set_parent_depth_in(window_id: gpui::WindowId, depth: usize) {
+    set_parent_depth_keyed(Some(window_id), depth);
 }
 
 /// Reset outlet tracking state to "no parent".
@@ -148,18 +188,42 @@ pub fn set_parent_depth(depth: usize) {
 /// Called by `router_view()` at the start of a render cycle,
 /// or between render passes to ensure clean state.
 pub fn reset_outlet_depth() {
-    PARENT_DEPTH.with(|p| p.set(None));
+    reset_outlet_depth_keyed(None);
+}
+
+/// Window-scoped variant of [`reset_outlet_depth`].
+pub fn reset_outlet_depth_in(window_id: gpui::WindowId) {
+    reset_outlet_depth_keyed(Some(window_id));
+}
+
+/// Remove stored outlet depth state for a closed window.
+pub(crate) fn clear_window_outlet_depth(window_id: gpui::WindowId) {
+    PARENT_DEPTH.with(|map| {
+        map.borrow_mut().remove(&Some(window_id));
+    });
 }
 
 /// Get current outlet depth without modifying state. Used by named outlets.
 #[must_use]
 pub fn current_outlet_depth() -> usize {
-    PARENT_DEPTH.with(|p| p.get().map_or(0, |d| d + 1))
+    current_outlet_depth_keyed(None)
+}
+
+/// Window-scoped variant of [`current_outlet_depth`].
+#[must_use]
+pub fn current_outlet_depth_in(window_id: gpui::WindowId) -> usize {
+    current_outlet_depth_keyed(Some(window_id))
 }
 
 /// Get the raw parent depth value (for debugging/testing).
 pub fn current_parent_depth() -> Option<usize> {
-    PARENT_DEPTH.with(Cell::get)
+    current_parent_depth_keyed(None)
+}
+
+/// Window-scoped variant of [`current_parent_depth`].
+#[must_use]
+pub fn current_parent_depth_in(window_id: gpui::WindowId) -> Option<usize> {
+    current_parent_depth_keyed(Some(window_id))
 }
 
 // ============================================================================
