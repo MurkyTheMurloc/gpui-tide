@@ -440,7 +440,7 @@ impl QueryParams {
 ///
 /// Encodes non-unreserved characters as percent-encoded UTF-8 bytes,
 /// correctly handling multi-byte Unicode characters.
-fn encode_uri_component(s: &str) -> String {
+pub(crate) fn encode_uri_component(s: &str) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(s.len());
     for c in s.chars() {
@@ -457,29 +457,48 @@ fn encode_uri_component(s: &str) -> String {
     result
 }
 
+const fn ascii_hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Simple URI component decoding
 ///
-/// Decodes percent-encoded UTF-8 byte sequences back into characters.
-/// Also handles `+` as space (form encoding).
+/// Decodes strict two-ASCII-hex-digit percent-encoded UTF-8 byte sequences
+/// back into characters without per-escape allocations. Also handles `+` as
+/// space (form encoding).
 fn decode_uri_component(s: &str) -> String {
-    let mut bytes = Vec::with_capacity(s.len());
-    let mut chars = s.chars();
+    let src = s.as_bytes();
+    let mut bytes = Vec::with_capacity(src.len());
+    let mut i = 0;
 
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                bytes.push(byte);
-            } else {
-                bytes.push(b'%');
-                bytes.extend_from_slice(hex.as_bytes());
+    while i < src.len() {
+        match src[i] {
+            b'%' => {
+                if let Some((h, l)) = src
+                    .get(i + 1)
+                    .and_then(|&hi| ascii_hex_val(hi))
+                    .zip(src.get(i + 2).and_then(|&lo| ascii_hex_val(lo)))
+                {
+                    bytes.push((h << 4) | l);
+                    i += 3;
+                } else {
+                    bytes.push(b'%');
+                    i += 1;
+                }
             }
-        } else if c == '+' {
-            bytes.push(b' ');
-        } else {
-            let mut buf = [0u8; 4];
-            let encoded = c.encode_utf8(&mut buf);
-            bytes.extend_from_slice(encoded.as_bytes());
+            b'+' => {
+                bytes.push(b' ');
+                i += 1;
+            }
+            other => {
+                bytes.push(other);
+                i += 1;
+            }
         }
     }
 
@@ -550,6 +569,15 @@ fn test_uri_decoding() {
 
     let decoded = decode_uri_component("hello+world");
     assert_eq!(decoded, "hello world");
+
+    // Strict 2-ASCII-hex-digit percent decoding (no `+` sign acceptance, no 1-digit escapes, no broken `%%20`)
+    assert_eq!(decode_uri_component("%+1"), "% 1");
+    assert_eq!(decode_uri_component("%a"), "%a");
+    assert_eq!(decode_uri_component("%"), "%");
+    assert_eq!(decode_uri_component("%%20"), "% ");
+    assert_eq!(decode_uri_component("100%25%2Fok"), "100%/ok");
+    assert_eq!(decode_uri_component("%C3%A4%C3%B6%C3%BC"), "äöü");
+    assert_eq!(decode_uri_component("%ZZ"), "%ZZ");
 }
 
 #[test]
