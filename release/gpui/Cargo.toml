@@ -114,7 +114,7 @@ features = ["compiled_data"]
 [dependencies.image]
 version = "0.25.1"
 default-features = false
-features = ["bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "rayon", "tga", "tiff", "webp"]
+features = ["bmp", "gif", "ico", "jpeg", "png", "pnm", "tiff", "webp"]
 
 [dependencies.inventory]
 version = "0.3.19"
