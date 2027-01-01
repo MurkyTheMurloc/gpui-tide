@@ -188,13 +188,33 @@ pub fn path_only(location: &str) -> &str {
     split_path_and_query(location).0
 }
 
-/// Split a location into its non-empty path segments (query and fragment excluded).
+/// Split a location into its normalized path segments (query and fragment excluded).
+///
+/// Resolves `.` and `..` dot-segments (clamped at root so traversal cannot
+/// escape `/`), and returns `None` if the path contains NUL or ASCII control
+/// characters (`0x00..=0x1F`, `0x7F`).
 #[must_use]
-pub(crate) fn segments(location: &str) -> Vec<&str> {
-    path_only(location)
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect()
+pub(crate) fn segments(location: &str) -> Option<Vec<&str>> {
+    let path = path_only(location);
+    if path.bytes().any(is_control_byte) || location.as_bytes().contains(&0) {
+        return None;
+    }
+
+    let mut normalized = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    Some(normalized)
+}
+
+const fn is_control_byte(byte: u8) -> bool {
+    byte < 0x20 || byte == 0x7F
 }
 
 /// Split a pattern into its non-empty segments.
@@ -310,7 +330,7 @@ pub(crate) fn match_prefix(
 /// Match `pattern` against the whole of `location` (query string ignored).
 #[must_use]
 pub(crate) fn match_full(pattern: &str, location: &str) -> Option<RouteParams> {
-    let segs = segments(location);
+    let segs = segments(location)?;
     let mut params = RouteParams::new();
     let consumed = match_prefix(pattern, &segs, &mut params)?;
     (consumed == segs.len()).then_some(params)
@@ -318,28 +338,47 @@ pub(crate) fn match_full(pattern: &str, location: &str) -> Option<RouteParams> {
 
 /// Substitute `:param` and `*wildcard` segments of `pattern` with values from `params`.
 ///
-/// Returns `None` if a parameter is missing or a value violates its constraint.
+/// `:param` values are percent-encoded so `/`, `?`, `#`, and `%` cannot inject
+/// extra path segments, query strings, or fragments. Returns `None` if a
+/// required parameter is missing, empty, a dot-segment (`.`/`..`), contains
+/// ASCII control characters, or violates its constraint.
 #[must_use]
 pub(crate) fn build_path(pattern: &str, params: &RouteParams) -> Option<String> {
     let mut out = String::new();
     for seg in pattern_segments(pattern) {
-        let piece = match PatternSegment::parse_lenient(seg) {
-            PatternSegment::Static(lit) => lit.to_string(),
+        match PatternSegment::parse_lenient(seg) {
+            PatternSegment::Static(lit) => {
+                out.push('/');
+                out.push_str(lit);
+            }
             PatternSegment::Param { name, constraint } => {
                 let value = params.get(name)?;
+                if value.is_empty()
+                    || value == "."
+                    || value == ".."
+                    || value.bytes().any(is_control_byte)
+                {
+                    return None;
+                }
                 if constraint.is_some_and(|c| !c.accepts(value)) {
                     return None;
                 }
-                value.clone()
+                out.push('/');
+                out.push_str(&crate::params::encode_uri_component(value));
             }
             PatternSegment::Wildcard { name } => {
                 let value = params.get(name).map_or("", String::as_str);
-                value.trim_matches('/').to_string()
+                if value.bytes().any(is_control_byte) {
+                    return None;
+                }
+                for part in value.split('/').filter(|s| !s.is_empty()) {
+                    if part == "." || part == ".." {
+                        return None;
+                    }
+                    out.push('/');
+                    out.push_str(&crate::params::encode_uri_component(part));
+                }
             }
-        };
-        if !piece.is_empty() {
-            out.push('/');
-            out.push_str(&piece);
         }
     }
     if out.is_empty() {
@@ -421,5 +460,58 @@ mod tests {
         p.insert("rest", "x/y");
         assert_eq!(build_path("/f/*rest", &p).as_deref(), Some("/f/x/y"));
         assert_eq!(build_path("/a/:missing", &p), None);
+    }
+
+    #[test]
+    fn build_path_encodes_and_rejects_injection() {
+        let mut p = RouteParams::new();
+        p.insert("id", "123/delete");
+        assert_eq!(
+            build_path("/users/:id", &p).as_deref(),
+            Some("/users/123%2Fdelete")
+        );
+
+        p.insert("id", "123?admin=true#x");
+        assert_eq!(
+            build_path("/users/:id", &p).as_deref(),
+            Some("/users/123%3Fadmin%3Dtrue%23x")
+        );
+
+        p.insert("id", "100%");
+        assert_eq!(
+            build_path("/users/:id", &p).as_deref(),
+            Some("/users/100%25")
+        );
+
+        // Empty, dot-segments, and control characters must be rejected
+        for bad in ["", ".", "..", "ok\0bad", "bad\nline"] {
+            p.insert("id", bad);
+            assert_eq!(build_path("/users/:id/settings", &p), None, "bad={bad:?}");
+        }
+
+        // Wildcard encodes query/fragment chars per segment and rejects traversal/controls
+        p.insert("rest", "docs/a?b=1#c");
+        assert_eq!(
+            build_path("/files/*rest", &p).as_deref(),
+            Some("/files/docs/a%3Fb%3D1%23c")
+        );
+        p.insert("rest", "public/../admin");
+        assert_eq!(build_path("/files/*rest", &p), None);
+    }
+
+    #[test]
+    fn segments_normalize_dots_and_reject_control_chars() {
+        assert_eq!(segments("/public/../admin"), Some(vec!["admin"]));
+        assert_eq!(segments("/../../admin/./panel"), Some(vec!["admin", "panel"]));
+        assert_eq!(segments("/a/b/.."), Some(vec!["a"]));
+        assert_eq!(segments("/public\0/admin"), None);
+        assert_eq!(segments("/users/1\r\n"), None);
+        assert_eq!(segments("/users/\x7f"), None);
+        assert_eq!(segments("/users?x=\0"), None);
+
+        // Traversal cannot bypass /public/*rest into /admin
+        assert!(m("/public/*rest", "/public/../admin").is_none());
+        assert!(m("/admin", "/public/../admin").is_some());
+        assert!(m("/users/:id", "/users/1\0").is_none());
     }
 }

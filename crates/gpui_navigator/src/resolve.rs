@@ -317,7 +317,10 @@ const MAX_DEPTH: usize = 16;
 /// ```
 #[must_use]
 pub fn resolve_match_stack(routes: &[Arc<Route>], path: &str) -> MatchStack {
-    let segments = matcher::segments(path);
+    let Some(segments) = matcher::segments(path) else {
+        warn_log!("Rejected invalid path '{}'", path);
+        return MatchStack::new();
+    };
 
     let mut stack = MatchStack::new();
     resolve_recursive(routes, &segments, 0, &RouteParams::new(), &mut stack);
@@ -550,7 +553,7 @@ pub fn resolve_named_outlet(
     }
 
     // For named outlets, resolve against remaining path segments
-    let all_segments = matcher::segments(current_path);
+    let all_segments = matcher::segments(current_path)?;
 
     // Calculate how many segments the parent chain consumed
     let consumed = count_consumed_segments(match_stack, parent_depth, &all_segments);
