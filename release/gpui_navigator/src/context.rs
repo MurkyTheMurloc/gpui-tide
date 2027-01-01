@@ -28,8 +28,6 @@
 //! });
 //! ```
 
-#[cfg(feature = "cache")]
-use crate::cache::{CacheStats, RouteCache};
 use crate::error::{ErrorHandlers, NavigationResult};
 use crate::history::{HistoryEntry, HistoryState};
 use crate::lifecycle::NavigationAction;
@@ -143,8 +141,6 @@ pub struct GlobalRouter {
     /// without resurrecting it into `component_cache`.
     #[cfg(feature = "transition")]
     previous_exit_views: HashMap<usize, AnyView>,
-    #[cfg(feature = "cache")]
-    nested_cache: RouteCache,
     named_routes: NamedRouteRegistry,
     /// Transition override stored behind interior mutability so `RouterOutlet::render`
     /// never calls `update_global::<GlobalRouter>` and nested outlets don't steal it.
@@ -214,8 +210,6 @@ impl GlobalRouter {
         warn_shadowed(self.state.routes(), &route);
         self.register_names(&route, "");
         self.state.add_route(route);
-        #[cfg(feature = "cache")]
-        self.nested_cache.clear();
         // Re-resolve match stack after adding routes
         self.re_resolve();
     }
@@ -315,8 +309,6 @@ impl GlobalRouter {
             return false;
         }
         self.cancel_pending();
-        #[cfg(feature = "cache")]
-        self.nested_cache.clear();
         #[cfg(feature = "transition")]
         {
             self.previous_stack = None;
@@ -675,9 +667,6 @@ impl GlobalRouter {
         target_stack: MatchStack,
         record_rollback: bool,
     ) -> Result<(crate::RouteChangeEvent, Option<NavigationRollback>), NavigationResult> {
-        #[cfg(feature = "cache")]
-        self.nested_cache.clear();
-
         #[cfg(feature = "transition")]
         let old_previous_stack = if record_rollback {
             self.previous_stack.clone()
@@ -1072,19 +1061,6 @@ impl GlobalRouter {
         &self.state
     }
 
-    /// Get nested route cache (mutable).
-    #[cfg(feature = "cache")]
-    pub const fn nested_cache_mut(&mut self) -> &mut RouteCache {
-        &mut self.nested_cache
-    }
-
-    /// Get nested route cache statistics.
-    #[cfg(feature = "cache")]
-    #[must_use]
-    pub const fn cache_stats(&self) -> &CacheStats {
-        self.nested_cache.stats()
-    }
-
     // ========================================================================
     // Error handlers
     // ========================================================================
@@ -1315,8 +1291,6 @@ impl Default for GlobalRouter {
             previous_stack: None,
             #[cfg(feature = "transition")]
             previous_exit_views: HashMap::new(),
-            #[cfg(feature = "cache")]
-            nested_cache: RouteCache::new(),
             named_routes: NamedRouteRegistry::new(),
             #[cfg(feature = "transition")]
             transitions: Rc::new(RefCell::new(TransitionSlot::default())),
