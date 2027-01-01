@@ -227,6 +227,7 @@ impl Clipboard {
     }
 
     pub fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        crate::fast::wayland_fixes::set_nonblocking(&fd);
         let mut written = 0;
         self.loop_handle
             .insert_source(
