@@ -592,7 +592,12 @@ impl CosmicTextSystemState {
             size: size(image.placement.width.into(), image.placement.height.into()),
         };
         if !bounds.is_zero() {
-            self.pending_glyph_images.insert(params.clone(), image);
+            crate::fast::atlas::insert_pending_glyph_image(
+                &mut self.pending_glyph_images,
+                params.clone(),
+                bounds,
+                image,
+            );
         }
         Ok(bounds)
     }
@@ -603,11 +608,12 @@ impl CosmicTextSystemState {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+        let fast_pending = self.pending_glyph_images.remove(params);
         if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
             anyhow::bail!("glyph bounds are empty");
         }
 
-        let mut image = match self.pending_glyph_images.remove(params) {
+        let mut image = match fast_pending {
             Some(image) => image,
             None => self.render_glyph_image(params)?,
         };

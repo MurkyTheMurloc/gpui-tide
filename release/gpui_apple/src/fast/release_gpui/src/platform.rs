@@ -1952,7 +1952,8 @@ pub trait AtlasBackend {
 
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
-    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    pub(crate) tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    pub(crate) fast_lru: crate::fast::atlas_budget::AtlasLru,
     pub backend: Backend,
 }
 
@@ -1960,6 +1961,7 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            fast_lru: crate::fast::atlas_budget::AtlasLru::default(),
             backend,
         }
     }
@@ -1970,6 +1972,7 @@ impl<Backend> AtlasState<Backend> {
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
+        crate::fast::atlas_budget::AtlasLru::clear(&mut self.fast_lru);
         reset_backend(&mut self.backend);
     }
 }
@@ -1987,7 +1990,10 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
         match self.tiles_by_key.entry(key) {
-            Entry::Occupied(entry) => Ok(Some(*entry.get())),
+            Entry::Occupied(entry) => {
+                crate::fast::atlas_budget::AtlasLru::note(&mut self.fast_lru, entry.key());
+                Ok(Some(*entry.get()))
+            }
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
                 let Some((size, bytes)) = build()? else {
@@ -1996,6 +2002,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                 let tile = self
                     .backend
                     .insert(entry.key().texture_kind(), size, &bytes)?;
+                crate::fast::atlas_budget::AtlasLru::note(&mut self.fast_lru, entry.key());
                 entry.insert(tile);
                 Ok(Some(tile))
             }
@@ -2003,6 +2010,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     }
 
     pub fn remove(&mut self, key: &AtlasKey) {
+        crate::fast::atlas_budget::AtlasLru::remove(&mut self.fast_lru, key);
         if let Some(tile) = self.tiles_by_key.remove(key) {
             self.backend.remove(tile);
         }
