@@ -21,12 +21,16 @@
 //! Call [`start_navigation`](RouterState::start_navigation) to obtain an ID,
 //! then periodically check [`is_navigation_current`](RouterState::is_navigation_current).
 
-use crate::history::{History, HistoryEntry, HistoryState};
+use crate::history::{History, HistoryEntry, HistoryState, HistoryUndo};
 use crate::route::Route;
 use crate::{debug_log, trace_log, RouteChangeEvent, RouteMatch, RouteParams};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+/// Maximum number of cached `RouteMatch` entries in [`RouterState::cache`] so
+/// dynamic URLs (e.g. `/items/1`, `/items/2`, ...) cannot grow memory without bound.
+const MAX_MATCH_CACHE_ENTRIES: usize = 256;
 
 /// Core navigation state that tracks history, registered routes, and match cache.
 ///
@@ -163,7 +167,11 @@ impl RouterState {
         // Find matching route
         for route in &self.routes {
             if let Some(route_match) = route.matches(path) {
-                self.cache.insert(path.to_string(), route_match.clone());
+                let key = path.to_string();
+                if self.cache.len() >= MAX_MATCH_CACHE_ENTRIES {
+                    self.cache.clear();
+                }
+                self.cache.insert(key, route_match.clone());
                 return Some(route_match);
             }
         }
@@ -310,6 +318,39 @@ impl RouterState {
         Some(event)
     }
 
+    /// Push a path onto history and return a lightweight rollback delta.
+    pub(crate) fn push_undoable(
+        &mut self,
+        path: String,
+        state: Option<HistoryState>,
+    ) -> (RouteChangeEvent, HistoryUndo) {
+        self.history.push_undoable(path, state)
+    }
+
+    /// Replace the current history entry and return an O(1) rollback delta.
+    pub(crate) fn replace_undoable(
+        &mut self,
+        path: String,
+        state: Option<HistoryState>,
+    ) -> (RouteChangeEvent, HistoryUndo) {
+        self.history.replace_undoable(path, state)
+    }
+
+    /// Move back one step and return an O(1) rollback delta.
+    pub(crate) fn back_undoable(&mut self) -> Option<(RouteChangeEvent, HistoryUndo)> {
+        self.history.back_undoable()
+    }
+
+    /// Move forward one step and return an O(1) rollback delta.
+    pub(crate) fn forward_undoable(&mut self) -> Option<(RouteChangeEvent, HistoryUndo)> {
+        self.history.forward_undoable()
+    }
+
+    /// Roll back a history mutation using a delta produced by `*_undoable`.
+    pub(crate) fn apply_undo(&mut self, undo: HistoryUndo) {
+        self.history.apply_undo(undo);
+    }
+
     /// Return `true` if [`back`](Self::back) would succeed.
     #[must_use]
     pub const fn can_go_back(&self) -> bool {
@@ -340,7 +381,13 @@ impl RouterState {
         self.history.current_entry()
     }
 
-    /// Reset the history stack to a single `"/"` entry, clearing the match cache.
+    /// Return the current number of cached matches (for tests).
+    #[cfg(test)]
+    pub(crate) fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Clear all history and reset to a single entry at `"/"`, clearing the match cache.
     pub fn clear(&mut self) {
         self.history.clear("/".to_string());
         self.cache.clear();

@@ -162,6 +162,22 @@ impl Default for HistoryState {
     }
 }
 
+/// Lightweight undo delta for a single [`History`] mutation, avoiding a full
+/// deep clone of the history stack for lifecycle `on_enter` rollbacks.
+#[derive(Debug)]
+pub(crate) enum HistoryUndo {
+    Push {
+        prev_current: usize,
+        truncated: Vec<HistoryEntry>,
+        drained_front: Vec<HistoryEntry>,
+    },
+    Replace {
+        index: usize,
+        previous: HistoryEntry,
+    },
+    Cursor(usize),
+}
+
 /// Navigation history stack with configurable size limit.
 ///
 /// Follows browser-like semantics: pushing a new entry truncates any forward
@@ -310,6 +326,108 @@ impl History {
             })
         } else {
             None
+        }
+    }
+
+    /// Push a new entry and return both the event and a minimal undo delta.
+    pub(crate) fn push_undoable(
+        &mut self,
+        path: String,
+        state: Option<HistoryState>,
+    ) -> (RouteChangeEvent, HistoryUndo) {
+        let from = Some(self.current_path().to_string());
+        let prev_current = self.current;
+        let truncated = self.entries.split_off(self.current + 1);
+        let entry = match state {
+            Some(state) => HistoryEntry::with_state(path.clone(), state),
+            None => HistoryEntry::new(path.clone()),
+        };
+        self.entries.push(entry);
+        self.current += 1;
+
+        let drained_front = if self.max_size > 0 && self.entries.len() > self.max_size {
+            let excess = self.entries.len() - self.max_size;
+            self.current = self.current.saturating_sub(excess);
+            self.entries.drain(0..excess).collect()
+        } else {
+            Vec::new()
+        };
+
+        let event = RouteChangeEvent {
+            from,
+            to: path,
+            direction: NavigationDirection::Forward,
+        };
+        let undo = HistoryUndo::Push {
+            prev_current,
+            truncated,
+            drained_front,
+        };
+        (event, undo)
+    }
+
+    /// Replace the current entry and return both the event and an O(1) undo delta.
+    pub(crate) fn replace_undoable(
+        &mut self,
+        path: String,
+        state: Option<HistoryState>,
+    ) -> (RouteChangeEvent, HistoryUndo) {
+        let from = Some(self.current_path().to_string());
+        let index = self.current;
+        let entry = match state {
+            Some(state) => HistoryEntry::with_state(path.clone(), state),
+            None => HistoryEntry::new(path.clone()),
+        };
+        let previous = std::mem::replace(&mut self.entries[index], entry);
+        let event = RouteChangeEvent {
+            from,
+            to: path,
+            direction: NavigationDirection::Replace,
+        };
+        (event, HistoryUndo::Replace { index, previous })
+    }
+
+    /// Move one step back and return the event plus an O(1) cursor undo delta.
+    pub(crate) fn back_undoable(&mut self) -> Option<(RouteChangeEvent, HistoryUndo)> {
+        let prev_current = self.current;
+        let event = self.back()?;
+        Some((event, HistoryUndo::Cursor(prev_current)))
+    }
+
+    /// Move one step forward and return the event plus an O(1) cursor undo delta.
+    pub(crate) fn forward_undoable(&mut self) -> Option<(RouteChangeEvent, HistoryUndo)> {
+        let prev_current = self.current;
+        let event = self.forward()?;
+        Some((event, HistoryUndo::Cursor(prev_current)))
+    }
+
+    /// Roll back a mutation previously produced by `*_undoable`.
+    pub(crate) fn apply_undo(&mut self, undo: HistoryUndo) {
+        match undo {
+            HistoryUndo::Push {
+                prev_current,
+                truncated,
+                drained_front,
+            } => {
+                if !drained_front.is_empty() {
+                    let mut restored = drained_front;
+                    restored.append(&mut self.entries);
+                    self.entries = restored;
+                }
+                self.entries.pop();
+                self.entries.extend(truncated);
+                self.current = prev_current;
+            }
+            HistoryUndo::Replace { index, previous } => {
+                if index < self.entries.len() {
+                    self.entries[index] = previous;
+                }
+            }
+            HistoryUndo::Cursor(prev_current) => {
+                if prev_current < self.entries.len() {
+                    self.current = prev_current;
+                }
+            }
         }
     }
 
