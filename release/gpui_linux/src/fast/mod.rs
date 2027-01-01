@@ -10,7 +10,11 @@
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) mod composition;
 #[cfg(feature = "wayland")]
+pub(crate) mod presentation;
+#[cfg(feature = "wayland")]
 pub(crate) mod wayland_connection;
+#[cfg(feature = "wayland")]
+pub(crate) mod wayland_fixes;
 #[cfg(feature = "wayland")]
 pub(crate) mod wayland_viewport;
 #[cfg(feature = "x11")]

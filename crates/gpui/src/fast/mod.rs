@@ -15,7 +15,9 @@
 //! root one by one, in `gpui.rs`.
 
 pub(crate) mod a11y;
+pub(crate) mod animation;
 pub(crate) mod app_borrow;
+pub(crate) mod atlas_budget;
 pub(crate) mod clock;
 pub(crate) mod composition;
 pub(crate) mod dependencies;

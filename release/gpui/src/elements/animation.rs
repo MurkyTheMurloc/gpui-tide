@@ -1,3 +1,4 @@
+// Modified by Longbridge for gpui-fast.
 use scheduler::Instant;
 use std::{cell::Cell, rc::Rc, time::Duration};
 
@@ -407,22 +408,13 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 } else {
                     cx.background_executor().now() - state.start
                 };
-                let mut delta = elapsed.as_secs_f32() / duration.as_secs_f32();
-
-                let mut done = false;
-                if delta > 1.0 {
-                    if self.animations[animation_ix].oneshot {
-                        if animation_ix >= self.animations.len() - 1 {
-                            done = true;
-                        } else {
-                            state.start = cx.background_executor().now();
-                            state.animation_ix += 1;
-                        }
-                        delta = 1.0;
-                    } else {
-                        delta %= 1.0;
-                    }
-                }
+                let (delta, done) = crate::fast::animation::step(
+                    &self.animations,
+                    elapsed,
+                    &mut state.animation_ix,
+                    &mut state.start,
+                    cx.background_executor().now(),
+                );
                 (animation_ix, delta, done)
             };
             let delta = (self.animations[animation_ix].easing)(delta);
