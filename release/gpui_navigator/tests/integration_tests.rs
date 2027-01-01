@@ -465,6 +465,7 @@ fn test_lifecycle_navigation_action_variants() {
 // Cache Tests
 // ============================================================================
 
+#[cfg(feature = "cache")]
 #[test]
 fn test_route_cache_stats() {
     let mut cache = RouteCache::new();
