@@ -38,7 +38,7 @@ use crate::{
     debug_log, error_log, info_log, trace_log, warn_log, IntoRoute, QueryParams, Route,
     RouteParams, RouterState,
 };
-use gpui::{AnyView, App, BorrowAppContext, Global};
+use gpui::{AnyView, App, BorrowAppContext, Global, Window, WindowId};
 use std::borrow::BorrowMut;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -128,6 +128,9 @@ impl std::fmt::Debug for NavigationRequest {
 /// (guards -> middleware -> navigation -> middleware).
 #[derive(Clone)]
 pub struct GlobalRouter {
+    /// Owning window when stored inside [`WindowRouters`], or `None` for the
+    /// process-wide `GlobalRouter` singleton.
+    window_id: Option<WindowId>,
     state: RouterState,
     /// Pre-resolved route chain for the current path.
     /// Built once per navigation, consumed by outlets during render.
@@ -151,6 +154,8 @@ pub struct GlobalRouter {
     component_cache: Rc<RefCell<ComponentCacheStore>>,
     /// Custom error handlers for 404 and navigation errors.
     error_handlers: ErrorHandlers,
+    /// Theme colors used by built-in fallback pages (404, loading, error) and `router_link`.
+    default_page_theme: crate::widgets::DefaultPageTheme,
     /// Navigation waiting on async guards.
     pending: Option<PendingNavigation>,
     /// Id source for pending navigations.
@@ -169,6 +174,22 @@ impl GlobalRouter {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a new router scoped to a specific GPUI window.
+    #[must_use]
+    pub fn new_for_window(window_id: WindowId) -> Self {
+        Self {
+            window_id: Some(window_id),
+            ..Self::default()
+        }
+    }
+
+    /// Return the owning window ID if this router is window-scoped, or `None`
+    /// for the global singleton router.
+    #[must_use]
+    pub const fn window_id(&self) -> Option<WindowId> {
+        self.window_id
     }
 
     /// Get the pre-resolved match stack for the current path.
@@ -1074,6 +1095,17 @@ impl GlobalRouter {
         &self.error_handlers
     }
 
+    /// Set the theme colors used by built-in fallback pages (404, loading, error).
+    pub const fn set_default_page_theme(&mut self, theme: crate::widgets::DefaultPageTheme) {
+        self.default_page_theme = theme;
+    }
+
+    /// Get the current theme colors used by built-in fallback pages.
+    #[must_use]
+    pub const fn default_page_theme(&self) -> crate::widgets::DefaultPageTheme {
+        self.default_page_theme
+    }
+
     // ========================================================================
     // Component cache
     // ========================================================================
@@ -1081,25 +1113,38 @@ impl GlobalRouter {
     /// Get a cached component view by key, marking it as recently used in O(1).
     #[must_use]
     pub fn get_cached_component(&self, key: &str) -> Option<AnyView> {
-        RefCell::borrow_mut(&self.component_cache).get(key)
+        RefCell::borrow_mut(&self.component_cache).get(self.window_id, key)
+    }
+
+    /// Get a cached component view scoped to `window_id`, marking it as
+    /// recently used in O(1). Prevents sharing window-bound entities across windows.
+    #[must_use]
+    pub(crate) fn get_cached_component_for_window(
+        &self,
+        window_id: WindowId,
+        key: &str,
+    ) -> Option<AnyView> {
+        RefCell::borrow_mut(&self.component_cache).get(Some(window_id), key)
     }
 
     /// Store a component view in the cache, evicting the least recently used
     /// entry in O(1) if the cache is full.
     pub fn cache_component(&mut self, key: String, view: AnyView) {
-        RefCell::borrow_mut(&self.component_cache).insert(None, None, key, view);
+        RefCell::borrow_mut(&self.component_cache).insert(self.window_id, None, None, key, view);
     }
 
-    /// Store a component view owned by a specific `Route` instance via interior
-    /// mutability so `render()` never triggers `update_global::<GlobalRouter>`.
-    pub(crate) fn cache_route_component(
+    /// Store a component view owned by a specific `Route` instance and window
+    /// via interior mutability so `render()` never triggers `update_global`.
+    pub(crate) fn cache_route_component_for_window(
         &self,
+        window_id: WindowId,
         route_id: u64,
         route_path: &str,
         key: String,
         view: AnyView,
     ) {
         RefCell::borrow_mut(&self.component_cache).insert(
+            Some(window_id),
             Some(route_id),
             Some(route_path.to_string()),
             key,
@@ -1138,12 +1183,12 @@ impl GlobalRouter {
     }
 
     /// The cached page view rendered for a match-stack entry, looked up by
-    /// exact `(route_id, component_type_id, params)`.
+    /// exact `(window_id, route_id, component_type_id, params)`.
     fn page_view(&self, entry: &crate::resolve::MatchEntry) -> Option<AnyView> {
         let type_id = entry.route.component_type_id?;
         let params = entry.route.component_uses_params.then_some(&entry.params);
         let key = crate::route::component_cache_key(entry.route.id(), type_id, params);
-        RefCell::borrow(&self.component_cache).peek(&key)
+        RefCell::borrow(&self.component_cache).peek_for_window(self.window_id, &key)
     }
 
     /// Route IDs and paths of the levels being left that opted out of caching
@@ -1284,6 +1329,7 @@ impl GlobalRouter {
 impl Default for GlobalRouter {
     fn default() -> Self {
         Self {
+            window_id: None,
             state: RouterState::new(),
             match_stack: MatchStack::new(),
             #[cfg(feature = "transition")]
@@ -1297,6 +1343,7 @@ impl Default for GlobalRouter {
                 DEFAULT_COMPONENT_CACHE_CAPACITY,
             ))),
             error_handlers: ErrorHandlers::new(),
+            default_page_theme: crate::widgets::DefaultPageTheme::default(),
             pending: None,
             nav_seq: 0,
             change_seq: 0,
@@ -1308,6 +1355,80 @@ impl Default for GlobalRouter {
 }
 
 impl Global for GlobalRouter {}
+
+/// Registry holding independent per-window [`GlobalRouter`] instances, keyed by
+/// [`WindowId`].
+#[derive(Default)]
+pub(crate) struct WindowRouters {
+    routers: HashMap<WindowId, GlobalRouter>,
+}
+
+impl WindowRouters {
+    pub(crate) fn get(&self, window_id: WindowId) -> Option<&GlobalRouter> {
+        self.routers.get(&window_id)
+    }
+
+    fn get_mut(&mut self, window_id: WindowId) -> Option<&mut GlobalRouter> {
+        self.routers.get_mut(&window_id)
+    }
+}
+
+impl Global for WindowRouters {}
+
+/// Identifies whether a navigation/render operation targets the process-wide
+/// [`GlobalRouter`] or a window-scoped router inside [`WindowRouters`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RouterScope {
+    Global,
+    Window(WindowId),
+}
+
+fn resolve_scope(cx: &App, window_id: WindowId) -> RouterScope {
+    if cx
+        .try_global::<WindowRouters>()
+        .is_some_and(|wr| wr.routers.contains_key(&window_id))
+    {
+        RouterScope::Window(window_id)
+    } else {
+        RouterScope::Global
+    }
+}
+
+fn with_scope_router<R>(
+    cx: &App,
+    scope: RouterScope,
+    f: impl FnOnce(&GlobalRouter) -> R,
+) -> Option<R> {
+    match scope {
+        RouterScope::Global => cx.try_global::<GlobalRouter>().map(f),
+        RouterScope::Window(wid) => cx
+            .try_global::<WindowRouters>()
+            .and_then(|wr| wr.get(wid))
+            .map(f),
+    }
+}
+
+fn update_scope_router<R>(
+    cx: &mut App,
+    scope: RouterScope,
+    f: impl FnOnce(&mut GlobalRouter) -> R,
+) -> Option<R> {
+    match scope {
+        RouterScope::Global => {
+            cx.try_global::<GlobalRouter>()?;
+            Some(cx.update_global::<GlobalRouter, _>(|router, _| f(router)))
+        }
+        RouterScope::Window(wid) => {
+            if !cx
+                .try_global::<WindowRouters>()
+                .is_some_and(|wr| wr.routers.contains_key(&wid))
+            {
+                return None;
+            }
+            cx.update_global::<WindowRouters, _>(|wr, _| wr.get_mut(wid).map(f))
+        }
+    }
+}
 
 // ============================================================================
 // Navigation operation type
@@ -1392,9 +1513,13 @@ struct TransitionSlot {
     active_for_change: Option<(u64, Transition)>,
 }
 
+/// Key for cached component views, partitioned by `Option<WindowId>` so two
+/// windows never share window-bound entities or `FocusHandle`s.
+type ComponentCacheKey = (Option<WindowId>, String);
+
 /// Interior-mutable O(1) LRU component cache store.
 struct ComponentCacheStore {
-    entries: HashMap<String, CachedComponent>,
+    entries: HashMap<ComponentCacheKey, CachedComponent>,
     capacity: usize,
     lru: ComponentLru,
 }
@@ -1408,26 +1533,39 @@ impl ComponentCacheStore {
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<AnyView> {
-        let cached = self.entries.get(key)?;
+    fn get(&mut self, window_id: Option<WindowId>, key: &str) -> Option<AnyView> {
+        let lookup = (window_id, key.to_string());
+        let cached = self.entries.get(&lookup)?;
         let slot = cached.slot;
         let view = cached.view.clone();
         self.lru.touch(slot);
         Some(view)
     }
 
-    fn peek(&self, key: &str) -> Option<AnyView> {
-        self.entries.get(key).map(|c| c.view.clone())
+    fn peek_for_window(&self, window_id: Option<WindowId>, key: &str) -> Option<AnyView> {
+        if let Some(cached) = self.entries.get(&(window_id, key.to_string())) {
+            return Some(cached.view.clone());
+        }
+        if window_id.is_none() {
+            return self
+                .entries
+                .iter()
+                .find(|((_, k), _)| k == key)
+                .map(|(_, cached)| cached.view.clone());
+        }
+        None
     }
 
     fn insert(
         &mut self,
+        window_id: Option<WindowId>,
         route_id: Option<u64>,
         route_path: Option<String>,
         key: String,
         view: AnyView,
     ) {
-        if let Some(existing) = self.entries.get_mut(&key) {
+        let full_key = (window_id, key);
+        if let Some(existing) = self.entries.get_mut(&full_key) {
             existing.view = view;
             if route_id.is_some() {
                 existing.route_id = route_id;
@@ -1445,13 +1583,13 @@ impl ComponentCacheStore {
             let Some(oldest) = self.lru.pop_lru() else {
                 break;
             };
-            trace_log!("Evicting cached component '{}'", oldest);
+            trace_log!("Evicting cached component '{:?}'", oldest);
             self.entries.remove(&oldest);
         }
 
-        let slot = self.lru.push_mru(key.clone());
+        let slot = self.lru.push_mru(full_key.clone());
         self.entries.insert(
-            key,
+            full_key,
             CachedComponent {
                 view,
                 slot,
@@ -1476,7 +1614,7 @@ impl ComponentCacheStore {
     }
 
     fn evict_route(&mut self, route_id: u64) -> usize {
-        let keys: Vec<(String, usize)> = self
+        let keys: Vec<(ComponentCacheKey, usize)> = self
             .entries
             .iter()
             .filter(|(_, cached)| cached.route_id == Some(route_id))
@@ -1492,10 +1630,10 @@ impl ComponentCacheStore {
 
     fn evict_by_path(&mut self, route_path: &str) -> usize {
         let prefix = component_key_prefix(route_path);
-        let keys: Vec<(String, usize)> = self
+        let keys: Vec<(ComponentCacheKey, usize)> = self
             .entries
             .iter()
-            .filter(|(key, cached)| {
+            .filter(|((_, key), cached)| {
                 cached.route_path.as_deref() == Some(route_path) || key.starts_with(&prefix)
             })
             .map(|(k, cached)| (k.clone(), cached.slot))
@@ -1526,7 +1664,7 @@ struct CachedComponent {
 /// Node in the arena-backed doubly-linked list tracking component cache recency.
 #[derive(Clone)]
 struct LruNode {
-    key: String,
+    key: ComponentCacheKey,
     prev: Option<usize>,
     next: Option<usize>,
 }
@@ -1541,7 +1679,7 @@ struct ComponentLru {
 }
 
 impl ComponentLru {
-    fn push_mru(&mut self, key: String) -> usize {
+    fn push_mru(&mut self, key: ComponentCacheKey) -> usize {
         let node = LruNode {
             key,
             prev: None,
@@ -1601,7 +1739,7 @@ impl ComponentLru {
         }
     }
 
-    fn remove(&mut self, slot: usize) -> Option<String> {
+    fn remove(&mut self, slot: usize) -> Option<ComponentCacheKey> {
         let node = self.nodes.get_mut(slot)?.take()?;
         if let Some(p) = node.prev {
             if let Some(p_node) = self.nodes[p].as_mut() {
@@ -1621,7 +1759,7 @@ impl ComponentLru {
         Some(node.key)
     }
 
-    fn pop_lru(&mut self) -> Option<String> {
+    fn pop_lru(&mut self) -> Option<ComponentCacheKey> {
         let tail = self.tail?;
         self.remove(tail)
     }
@@ -1720,6 +1858,68 @@ where
     cx.set_global(router);
 }
 
+/// Initialize an isolated router for a specific GPUI [`Window`].
+///
+/// Each window initialized via `init_window_router` gets its own independent
+/// history, match stack, pending async navigation, transition state, and
+/// component cache. Widgets rendered inside `window` (`RouterView`,
+/// `RouterOutlet`, `render_router_outlet`, `Route::component*`,
+/// `with_mouse_navigation`) automatically resolve to this window's router.
+pub fn init_window_router<F>(window: &Window, cx: &mut App, configure: F)
+where
+    F: FnOnce(&mut GlobalRouter),
+{
+    init_router_for_window(window.window_handle().window_id(), cx, configure);
+}
+
+/// Initialize an isolated router for a specific [`WindowId`].
+pub fn init_router_for_window<F>(window_id: WindowId, cx: &mut App, configure: F)
+where
+    F: FnOnce(&mut GlobalRouter),
+{
+    let mut router = GlobalRouter::new_for_window(window_id);
+    configure(&mut router);
+    if !cx.has_global::<WindowRouters>() {
+        cx.set_global(WindowRouters::default());
+    }
+    cx.update_global::<WindowRouters, _>(|wr, _| {
+        wr.routers.insert(window_id, router);
+    });
+}
+
+/// Remove the window-scoped router and clean up tracked routed views and
+/// outlet depth state for a closed window.
+pub fn remove_window_router(window_id: WindowId, cx: &mut App) -> Option<GlobalRouter> {
+    crate::resolve::clear_window_outlet_depth(window_id);
+    ROUTED_VIEWS.with(|map| {
+        map.borrow_mut().remove(&RouterScope::Window(window_id));
+    });
+    if !cx.has_global::<WindowRouters>() {
+        return None;
+    }
+    cx.update_global::<WindowRouters, _>(|wr, _| wr.routers.remove(&window_id))
+}
+
+/// Non-panicking lookup of the process-wide [`GlobalRouter`].
+#[must_use]
+pub fn try_router(cx: &App) -> Option<&GlobalRouter> {
+    cx.try_global::<GlobalRouter>()
+}
+
+/// Non-panicking lookup of the router active for `window_id`: returns that
+/// window's isolated router if initialized via [`init_window_router`], or
+/// falls back to the process-wide [`GlobalRouter`].
+#[must_use]
+pub fn try_router_for_window(cx: &App, window_id: WindowId) -> Option<&GlobalRouter> {
+    if let Some(router) = cx
+        .try_global::<WindowRouters>()
+        .and_then(|wr| wr.get(window_id))
+    {
+        return Some(router);
+    }
+    cx.try_global::<GlobalRouter>()
+}
+
 /// Navigate to a path using the global router and refresh routed views.
 pub fn navigate(cx: &mut App, path: impl Into<String>) {
     let _ = drive_navigation_intent(cx, NavIntent::new(path.into(), NavigateOp::Push));
@@ -1727,11 +1927,12 @@ pub fn navigate(cx: &mut App, path: impl Into<String>) {
 
 /// Return the current path from the global router.
 pub fn current_path(cx: &App) -> String {
-    cx.router().current_path().to_string()
+    cx.try_global::<GlobalRouter>()
+        .map_or_else(String::new, |r| r.current_path().to_string())
 }
 
 // ============================================================================
-// NavigatorHandle
+// NavigatorHandle & WindowNavigatorHandle
 // ============================================================================
 
 /// Handle returned by [`Navigator::of`] for fluent chained navigation.
@@ -1774,6 +1975,39 @@ impl<C: BorrowAppContext + BorrowMut<App>> NavigatorHandle<'_, C> {
     }
 }
 
+/// Handle returned by [`Navigator::of_window`] for fluent window-scoped navigation.
+#[must_use]
+pub struct WindowNavigatorHandle<'a, C: BorrowAppContext> {
+    window_id: WindowId,
+    cx: &'a mut C,
+}
+
+impl<C: BorrowAppContext + BorrowMut<App>> WindowNavigatorHandle<'_, C> {
+    /// Navigate to a new path in this window.
+    pub fn push(self, route: impl IntoRoute) -> Self {
+        Navigator::push_for_window(self.window_id, self.cx, route);
+        self
+    }
+
+    /// Replace current path without adding to history in this window.
+    pub fn replace(self, route: impl IntoRoute) -> Self {
+        Navigator::replace_for_window(self.window_id, self.cx, route);
+        self
+    }
+
+    /// Go back to the previous route in this window.
+    pub fn pop(self) -> Self {
+        Navigator::back_for_window(self.window_id, self.cx);
+        self
+    }
+
+    /// Go forward in history in this window.
+    pub fn forward(self) -> Self {
+        Navigator::forward_for_window(self.window_id, self.cx);
+        self
+    }
+}
+
 // ============================================================================
 // Navigator
 // ============================================================================
@@ -1802,6 +2036,234 @@ impl Navigator {
     /// Get a [`NavigatorHandle`] for chained navigation calls.
     pub const fn of<C: BorrowAppContext + BorrowMut<App>>(cx: &mut C) -> NavigatorHandle<'_, C> {
         NavigatorHandle { cx }
+    }
+
+    /// Get a [`WindowNavigatorHandle`] for chained navigation calls targeting `window_id`.
+    pub const fn of_window<C: BorrowAppContext + BorrowMut<App>>(
+        window_id: WindowId,
+        cx: &mut C,
+    ) -> WindowNavigatorHandle<'_, C> {
+        WindowNavigatorHandle { window_id, cx }
+    }
+
+    /// Non-panicking lookup of the current path on the global router.
+    #[must_use]
+    pub fn try_current_path(cx: &App) -> Option<String> {
+        cx.try_global::<GlobalRouter>()
+            .map(|r| r.current_path().to_string())
+    }
+
+    /// Navigate to a new path in `window` (using its window-scoped router if
+    /// initialized, otherwise falling back to the global router).
+    pub fn push_in(
+        window: &Window,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) {
+        let _ = Self::try_push_for_window(window.window_handle().window_id(), cx, route);
+    }
+
+    /// Navigate to a new path in `window` and return the pipeline's [`NavigationResult`].
+    pub fn try_push_in(
+        window: &Window,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) -> NavigationResult {
+        Self::try_push_for_window(window.window_handle().window_id(), cx, route)
+    }
+
+    /// Navigate to a new path in the router for `window_id`.
+    pub fn push_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) {
+        let _ = Self::try_push_for_window(window_id, cx, route);
+    }
+
+    /// Navigate to a new path in the router for `window_id` and return the pipeline result.
+    pub fn try_push_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) -> NavigationResult {
+        let app = cx.borrow_mut();
+        let scope = resolve_scope(app, window_id);
+        let descriptor = route.into_route();
+        drive_navigation_intent_for(app, scope, NavIntent::new(descriptor.path, NavigateOp::Push), 0)
+    }
+
+    /// Replace the current path in `window`.
+    pub fn replace_in(
+        window: &Window,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) {
+        let _ = Self::try_replace_for_window(window.window_handle().window_id(), cx, route);
+    }
+
+    /// Replace the current path in `window` and return the pipeline's [`NavigationResult`].
+    pub fn try_replace_in(
+        window: &Window,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) -> NavigationResult {
+        Self::try_replace_for_window(window.window_handle().window_id(), cx, route)
+    }
+
+    /// Replace the current path in the router for `window_id`.
+    pub fn replace_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) {
+        let _ = Self::try_replace_for_window(window_id, cx, route);
+    }
+
+    /// Replace the current path in the router for `window_id` and return the pipeline result.
+    pub fn try_replace_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+        route: impl IntoRoute,
+    ) -> NavigationResult {
+        let app = cx.borrow_mut();
+        let scope = resolve_scope(app, window_id);
+        let descriptor = route.into_route();
+        drive_navigation_intent_for(
+            app,
+            scope,
+            NavIntent::new(descriptor.path, NavigateOp::Replace),
+            0,
+        )
+    }
+
+    /// Go back in `window`'s history.
+    pub fn back_in(window: &Window, cx: &mut (impl BorrowAppContext + BorrowMut<App>)) {
+        let _ = Self::try_back_for_window(window.window_handle().window_id(), cx);
+    }
+
+    /// Alias for [`back_in`](Self::back_in).
+    pub fn pop_in(window: &Window, cx: &mut (impl BorrowAppContext + BorrowMut<App>)) {
+        Self::back_in(window, cx);
+    }
+
+    /// Go back in `window`'s history and return the result, or `None` at start of history.
+    pub fn try_back_in(
+        window: &Window,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+    ) -> Option<NavigationResult> {
+        Self::try_back_for_window(window.window_handle().window_id(), cx)
+    }
+
+    /// Go back in the history of `window_id`.
+    pub fn back_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+    ) {
+        let _ = Self::try_back_for_window(window_id, cx);
+    }
+
+    /// Go back in the history of `window_id` and return the result, or `None` at start of history.
+    pub fn try_back_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+    ) -> Option<NavigationResult> {
+        let app = cx.borrow_mut();
+        let scope = resolve_scope(app, window_id);
+        let target = with_scope_router(app, scope, |r| {
+            r.state.peek_back_path().map(str::to_string)
+        })??;
+        Some(drive_navigation_intent_for(
+            app,
+            scope,
+            NavIntent::new(target, NavigateOp::Back),
+            0,
+        ))
+    }
+
+    /// Go forward in `window`'s history.
+    pub fn forward_in(window: &Window, cx: &mut (impl BorrowAppContext + BorrowMut<App>)) {
+        let _ = Self::try_forward_for_window(window.window_handle().window_id(), cx);
+    }
+
+    /// Go forward in `window`'s history and return the result, or `None` at end of history.
+    pub fn try_forward_in(
+        window: &Window,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+    ) -> Option<NavigationResult> {
+        Self::try_forward_for_window(window.window_handle().window_id(), cx)
+    }
+
+    /// Go forward in the history of `window_id`.
+    pub fn forward_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+    ) {
+        let _ = Self::try_forward_for_window(window_id, cx);
+    }
+
+    /// Go forward in the history of `window_id` and return the result, or `None` at end of history.
+    pub fn try_forward_for_window(
+        window_id: WindowId,
+        cx: &mut (impl BorrowAppContext + BorrowMut<App>),
+    ) -> Option<NavigationResult> {
+        let app = cx.borrow_mut();
+        let scope = resolve_scope(app, window_id);
+        let target = with_scope_router(app, scope, |r| {
+            r.state.peek_forward_path().map(str::to_string)
+        })??;
+        Some(drive_navigation_intent_for(
+            app,
+            scope,
+            NavIntent::new(target, NavigateOp::Forward),
+            0,
+        ))
+    }
+
+    /// Return the current path for `window` (non-panicking).
+    #[must_use]
+    pub fn current_path_in(window: &Window, cx: &App) -> Option<String> {
+        Self::current_path_for_window(window.window_handle().window_id(), cx)
+    }
+
+    /// Return the current path for `window_id` (non-panicking).
+    #[must_use]
+    pub fn current_path_for_window(window_id: WindowId, cx: &App) -> Option<String> {
+        try_router_for_window(cx, window_id).map(|r| r.current_path().to_string())
+    }
+
+    /// Return the current route params for `window_id`.
+    #[must_use]
+    pub fn params_for_window(window_id: WindowId, cx: &App) -> RouteParams {
+        try_router_for_window(cx, window_id)
+            .map(|r| r.match_stack().params())
+            .unwrap_or_default()
+    }
+
+    /// Return the current query params for `window_id`.
+    #[must_use]
+    pub fn query_for_window(window_id: WindowId, cx: &App) -> QueryParams {
+        try_router_for_window(cx, window_id)
+            .map(GlobalRouter::current_query)
+            .unwrap_or_default()
+    }
+
+    /// Return whether `window_id`'s history can go back.
+    #[must_use]
+    pub fn can_go_back_for_window(window_id: WindowId, cx: &App) -> bool {
+        try_router_for_window(cx, window_id).is_some_and(GlobalRouter::can_go_back)
+    }
+
+    /// Return whether `window_id`'s history can go forward.
+    #[must_use]
+    pub fn can_go_forward_for_window(window_id: WindowId, cx: &App) -> bool {
+        try_router_for_window(cx, window_id).is_some_and(GlobalRouter::can_go_forward)
+    }
+
+    /// Return whether `window_id`'s router has a pending async navigation.
+    #[must_use]
+    pub fn is_pending_for_window(window_id: WindowId, cx: &App) -> bool {
+        try_router_for_window(cx, window_id).is_some_and(GlobalRouter::is_pending)
     }
 
     /// Navigate to a new path.
@@ -1883,7 +2345,11 @@ impl Navigator {
     /// Go back and return the pipeline's result, or `None` at the start of history.
     pub fn try_back(cx: &mut (impl BorrowAppContext + BorrowMut<App>)) -> Option<NavigationResult> {
         let app = cx.borrow_mut();
-        let target = app.global::<GlobalRouter>().state.peek_back_path()?.to_string();
+        let target = app
+            .try_global::<GlobalRouter>()?
+            .state
+            .peek_back_path()?
+            .to_string();
         Some(drive_navigation_intent(
             app,
             NavIntent::new(target, NavigateOp::Back),
@@ -1901,7 +2367,7 @@ impl Navigator {
     ) -> Option<NavigationResult> {
         let app = cx.borrow_mut();
         let target = app
-            .global::<GlobalRouter>()
+            .try_global::<GlobalRouter>()?
             .state
             .peek_forward_path()?
             .to_string();
@@ -2044,7 +2510,7 @@ impl Navigator {
 /// navigation is blocked without mutating state.
 #[allow(clippy::too_many_lines)]
 fn drive_navigation_intent(cx: &mut App, intent: NavIntent) -> NavigationResult {
-    drive_navigation_intent_with_depth(cx, intent, 0)
+    drive_navigation_intent_for(cx, RouterScope::Global, intent, 0)
 }
 
 fn reenter_exited(already_exited: &mut Vec<Arc<Route>>, cx: &App, to: &str, from: &str) {
@@ -2060,8 +2526,9 @@ fn reenter_exited(already_exited: &mut Vec<Arc<Route>>, cx: &App, to: &str, from
 }
 
 #[allow(clippy::too_many_lines)]
-fn drive_navigation_intent_with_depth(
+fn drive_navigation_intent_for(
     cx: &mut App,
+    scope: RouterScope,
     mut intent: NavIntent,
     mut redirect_depth: usize,
 ) -> NavigationResult {
@@ -2070,8 +2537,9 @@ fn drive_navigation_intent_with_depth(
         let path = intent.path.clone();
         if redirect_depth >= MAX_REDIRECT_DEPTH {
             #[cfg(feature = "transition")]
-            cx.global::<GlobalRouter>().clear_pending_transition();
-            let current = cx.global::<GlobalRouter>().current_path().to_string();
+            let _ = with_scope_router(cx, scope, GlobalRouter::clear_pending_transition);
+            let current = with_scope_router(cx, scope, |r| r.current_path().to_string())
+                .unwrap_or_default();
             reenter_exited(&mut already_exited, cx, &current, &path);
             error_log!(
                 "Redirect loop detected (depth {}) navigating to '{}'",
@@ -2084,14 +2552,14 @@ fn drive_navigation_intent_with_depth(
             };
         }
 
-        if !intent.resumed && cx.global::<GlobalRouter>().is_pending() {
-            cx.update_global::<GlobalRouter, _>(|router, _| router.cancel_pending());
+        if !intent.resumed && with_scope_router(cx, scope, GlobalRouter::is_pending).unwrap_or(false)
+        {
+            let _ = update_scope_router(cx, scope, GlobalRouter::cancel_pending);
         }
 
         // Snapshot read-only inputs for this attempt, then drop the global borrow
         // before running any guard/lifecycle/middleware callbacks.
-        let (from, target_stack, common, leaving) = {
-            let router = cx.global::<GlobalRouter>();
+        let Some((from, target_stack, common, leaving)) = with_scope_router(cx, scope, |router| {
             let from = router.current_path().to_string();
             info_log!("Navigation {:?}: '{}' → '{}'", intent.op, from, path);
             let target_stack = resolve_match_stack(router.state.routes(), &path);
@@ -2102,19 +2570,24 @@ fn drive_navigation_intent_with_depth(
                 .map(|entry| (Arc::clone(&entry.route), router.page_view(entry)))
                 .collect();
             (from, target_stack, common, leaving)
+        }) else {
+            return NavigationResult::Blocked {
+                reason: "Router is not initialized".to_string(),
+                redirect: None,
+            };
         };
 
         let request = NavigationRequest::with_from(path.clone(), from.clone())
             .with_params(target_stack.params());
 
-        // Step 1: Sync + async guards (GlobalRouter is readable in `cx`)
+        // Step 1: Sync + async guards (router is readable in `cx`)
         #[cfg(feature = "guard")]
         {
             match GlobalRouter::run_guards(&target_stack, cx, &request) {
                 NavigationAction::Continue => {}
                 NavigationAction::Deny { reason } => {
                     #[cfg(feature = "transition")]
-                    cx.global::<GlobalRouter>().clear_pending_transition();
+                    let _ = with_scope_router(cx, scope, GlobalRouter::clear_pending_transition);
                     reenter_exited(&mut already_exited, cx, &from, &path);
                     warn_log!("Navigation to '{}' blocked: {}", path, reason);
                     return NavigationResult::Blocked {
@@ -2143,7 +2616,7 @@ fn drive_navigation_intent_with_depth(
                         path,
                         work.remaining_guards.len()
                     );
-                    cx.update_global::<GlobalRouter, _>(|router, _| {
+                    let _ = update_scope_router(cx, scope, |router| {
                         router.nav_seq += 1;
                         router.pending = Some(PendingNavigation {
                             id: router.nav_seq,
@@ -2153,14 +2626,14 @@ fn drive_navigation_intent_with_depth(
                             task: Rc::new(RefCell::new(None)),
                         });
                     });
-                    drive_pending_navigation(cx);
-                    redraw_routed_views(cx);
+                    drive_pending_navigation_for(cx, scope);
+                    redraw_routed_views_for(cx, scope);
                     return NavigationResult::Pending { path };
                 }
             }
         }
 
-        // Step 2: can_deactivate (leaf first, GlobalRouter readable)
+        // Step 2: can_deactivate (leaf first, router readable)
         let mut deactivate_action = NavigationAction::Continue;
         for (route, page) in &leaving {
             if already_exited.iter().any(|r| r.id() == route.id()) {
@@ -2178,7 +2651,7 @@ fn drive_navigation_intent_with_depth(
             NavigationAction::Continue => {}
             NavigationAction::Deny { reason } => {
                 #[cfg(feature = "transition")]
-                cx.global::<GlobalRouter>().clear_pending_transition();
+                let _ = with_scope_router(cx, scope, GlobalRouter::clear_pending_transition);
                 reenter_exited(&mut already_exited, cx, &from, &path);
                 warn_log!(
                     "Lifecycle can_deactivate blocked leaving '{}': {}",
@@ -2197,7 +2670,7 @@ fn drive_navigation_intent_with_depth(
             }
         }
 
-        // Step 3: on_exit (leaf first, GlobalRouter readable)
+        // Step 3: on_exit (leaf first, router readable)
         let mut exit_action = NavigationAction::Continue;
         for (route, _) in &leaving {
             if already_exited.iter().any(|r| r.id() == route.id()) {
@@ -2223,7 +2696,7 @@ fn drive_navigation_intent_with_depth(
             NavigationAction::Continue => {}
             NavigationAction::Deny { reason } => {
                 #[cfg(feature = "transition")]
-                cx.global::<GlobalRouter>().clear_pending_transition();
+                let _ = with_scope_router(cx, scope, GlobalRouter::clear_pending_transition);
                 reenter_exited(&mut already_exited, cx, &from, &path);
                 warn_log!("Lifecycle on_exit blocked leaving '{}': {}", from, reason);
                 return NavigationResult::Blocked {
@@ -2238,7 +2711,7 @@ fn drive_navigation_intent_with_depth(
             }
         }
 
-        // Step 4: before middleware (GlobalRouter readable)
+        // Step 4: before middleware (router readable)
         #[cfg(feature = "middleware")]
         GlobalRouter::run_middleware_before(&target_stack, cx, &request);
 
@@ -2254,7 +2727,7 @@ fn drive_navigation_intent_with_depth(
                 .is_some_and(|lifecycle| lifecycle.has_enter_hook())
         });
 
-        let mutation = cx.update_global::<GlobalRouter, _>(|router, _| {
+        let Some(mutation) = update_scope_router(cx, scope, |router| {
             let release_after = router.departing_non_keep_alive(common);
             match router.perform_navigation_undoable(
                 &intent,
@@ -2264,20 +2737,25 @@ fn drive_navigation_intent_with_depth(
                 Ok((event, rollback)) => Ok((event, rollback, release_after)),
                 Err(result) => Err(result),
             }
-        });
+        }) else {
+            return NavigationResult::Blocked {
+                reason: "Router is not initialized".to_string(),
+                redirect: None,
+            };
+        };
         let (event, rollback, release_after) = match mutation {
             Ok(ok) => ok,
             Err(result) => {
                 #[cfg(feature = "middleware")]
                 GlobalRouter::run_middleware_after(&target_stack, cx, &request);
                 #[cfg(feature = "transition")]
-                cx.global::<GlobalRouter>().clear_pending_transition();
+                let _ = with_scope_router(cx, scope, GlobalRouter::clear_pending_transition);
                 reenter_exited(&mut already_exited, cx, &from, &path);
                 return result;
             }
         };
 
-        // Step 6: on_enter (root first, GlobalRouter readable and already at new path)
+        // Step 6: on_enter (root first, router readable and already at new path)
         let mut entered_routes: Vec<Arc<Route>> = Vec::new();
         let mut enter_action = NavigationAction::Continue;
         for route in &entering_routes {
@@ -2305,7 +2783,7 @@ fn drive_navigation_intent_with_depth(
                         let _ = lifecycle.on_exit(cx);
                     }
                 }
-                cx.update_global::<GlobalRouter, _>(|router, _| {
+                let _ = update_scope_router(cx, scope, |router| {
                     #[cfg(feature = "transition")]
                     router.clear_pending_transition();
                     if let Some(rollback) = rollback {
@@ -2326,7 +2804,7 @@ fn drive_navigation_intent_with_depth(
                         let _ = lifecycle.on_exit(cx);
                     }
                 }
-                cx.update_global::<GlobalRouter, _>(|router, _| {
+                let _ = update_scope_router(cx, scope, |router| {
                     if let Some(rollback) = rollback {
                         router.apply_rollback(rollback);
                     }
@@ -2354,49 +2832,93 @@ fn drive_navigation_intent_with_depth(
             }
         }
 
-        // Step 7: after middleware (GlobalRouter readable)
+        // Step 7: after middleware (router readable)
         #[cfg(feature = "middleware")]
         GlobalRouter::run_middleware_after(&target_stack, cx, &request);
 
         // Step 8: Finalize eviction, transition promotion, and change event
         let final_path = event.to.clone();
-        cx.update_global::<GlobalRouter, _>(|router, _| {
+        let _ = update_scope_router(cx, scope, |router| {
             router.finalize_navigation(release_after, event);
         });
-        redraw_routed_views(cx);
+        redraw_routed_views_for(cx, scope);
 
         info_log!(
             "Navigation complete: '{}' (stack depth: {})",
             final_path,
-            cx.global::<GlobalRouter>().match_stack.len()
+            with_scope_router(cx, scope, |r| r.match_stack.len()).unwrap_or(0)
         );
         return NavigationResult::Success { path: final_path };
     }
 }
 
 thread_local! {
-    /// The views that drew routed content since the last navigation.
-    static ROUTED_VIEWS: RefCell<std::collections::HashSet<gpui::EntityId>> =
+    /// The views that drew routed content since the last navigation, grouped by
+    /// router scope so navigating Window A only notifies Window A's views.
+    static ROUTED_VIEWS: RefCell<HashMap<RouterScope, std::collections::HashSet<gpui::EntityId>>> =
         RefCell::default();
 }
 
-/// Notes that the view `view` drew routed content, so the next navigation
-/// draws it again. Kept outside the router global: writing a global while
-/// drawing makes retained-mode GPUI rebuild every view that reads it.
+/// Notes that the view `view` drew routed content for the global router, so
+/// the next global navigation draws it again.
 pub fn note_routed_view(view: gpui::EntityId) {
-    ROUTED_VIEWS.with(|views| views.borrow_mut().insert(view));
+    ROUTED_VIEWS.with(|views| {
+        views
+            .borrow_mut()
+            .entry(RouterScope::Global)
+            .or_default()
+            .insert(view);
+    });
 }
 
-/// Draws what a navigation changed.
-///
-/// Under retained-mode GPUI `refresh_windows` rebuilds every
-/// view of every window. The views that read the router are already marked
-/// changed by the navigation's write to it; they only need their windows
-/// drawn, which notifying the views that drew routed content does. A window
-/// that reads the router without drawing an outlet, a `RouterView` or a
-/// `router_link` is not drawn by a navigation then.
-fn redraw_routed_views(cx: &mut App) {
-    for view in ROUTED_VIEWS.with(|views| std::mem::take(&mut *views.borrow_mut())) {
+/// Notes that the view `view` drew routed content inside `window_id`, so the
+/// next navigation affecting `window_id` draws it again without waking other windows.
+pub fn note_routed_view_in(window_id: WindowId, view: gpui::EntityId) {
+    ROUTED_VIEWS.with(|views| {
+        views
+            .borrow_mut()
+            .entry(RouterScope::Window(window_id))
+            .or_default()
+            .insert(view);
+    });
+}
+
+/// Draws what a navigation in `scope` changed without notifying unrelated windows.
+fn redraw_routed_views_for(cx: &mut App, scope: RouterScope) {
+    let to_notify: Vec<gpui::EntityId> = ROUTED_VIEWS.with(|views| {
+        let mut map = views.borrow_mut();
+        match scope {
+            RouterScope::Window(wid) => map
+                .remove(&RouterScope::Window(wid))
+                .map(|set| set.into_iter().collect())
+                .unwrap_or_default(),
+            RouterScope::Global => {
+                // Notify global-scoped views AND window views that do not have
+                // an isolated window router (i.e., windows using GlobalRouter).
+                let isolated: std::collections::HashSet<WindowId> = cx
+                    .try_global::<WindowRouters>()
+                    .map(|wr| wr.routers.keys().copied().collect())
+                    .unwrap_or_default();
+                let mut result = Vec::new();
+                let keys: Vec<RouterScope> = map
+                    .keys()
+                    .copied()
+                    .filter(|k| match k {
+                        RouterScope::Global => true,
+                        RouterScope::Window(wid) => !isolated.contains(wid),
+                    })
+                    .collect();
+                for k in keys {
+                    if let Some(set) = map.remove(&k) {
+                        result.extend(set);
+                    }
+                }
+                result
+            }
+        }
+    });
+
+    for view in to_notify {
         cx.notify(view);
     }
 }
@@ -2405,8 +2927,9 @@ fn redraw_routed_views(cx: &mut App) {
 /// foreground executor and store the `gpui::Task<()>` on `PendingNavigation` so
 /// cancelling or superseding the navigation drops the in-flight future.
 #[cfg(feature = "guard")]
-fn drive_pending_navigation(cx: &App) {
-    let Some((id, work)) = cx.global::<GlobalRouter>().take_pending_work() else {
+fn drive_pending_navigation_for(cx: &App, scope: RouterScope) {
+    let Some((id, work)) = with_scope_router(cx, scope, GlobalRouter::take_pending_work).flatten()
+    else {
         return;
     };
     let task = cx.spawn(async move |cx| {
@@ -2414,11 +2937,10 @@ fn drive_pending_navigation(cx: &App) {
         if matches!(action, NavigationAction::Continue) {
             for (route, guard_idx) in work.remaining_guards {
                 let next = cx.update(|cx| {
-                    let is_current = cx
-                        .global::<GlobalRouter>()
-                        .pending
-                        .as_ref()
-                        .is_some_and(|p| p.id == id);
+                    let is_current = with_scope_router(cx, scope, |r| {
+                        r.pending.as_ref().is_some_and(|p| p.id == id)
+                    })
+                    .unwrap_or(false);
                     if !is_current {
                         return None;
                     }
@@ -2437,16 +2959,15 @@ fn drive_pending_navigation(cx: &App) {
         }
         cx.update(|cx| {
             // Skip update_global and redraw_routed_views entirely if superseded.
-            let is_current = cx
-                .global::<GlobalRouter>()
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.id == id);
+            let is_current = with_scope_router(cx, scope, |r| {
+                r.pending.as_ref().is_some_and(|p| p.id == id)
+            })
+            .unwrap_or(false);
             if !is_current {
                 debug_log!("Async guard result for superseded navigation ignored");
                 return;
             }
-            let pending = cx.update_global::<GlobalRouter, _>(|router, _| router.pending.take());
+            let pending = update_scope_router(cx, scope, |router| router.pending.take()).flatten();
             let Some(pending) = pending else {
                 return;
             };
@@ -2456,22 +2977,24 @@ fn drive_pending_navigation(cx: &App) {
                 NavigationAction::Continue => {
                     let mut intent = pending.intent;
                     intent.resumed = true;
-                    let _ = drive_navigation_intent_with_depth(cx, intent, pending.redirect_depth);
+                    let _ =
+                        drive_navigation_intent_for(cx, scope, intent, pending.redirect_depth);
                 }
                 NavigationAction::Deny { reason } => {
                     #[cfg(feature = "transition")]
-                    cx.global::<GlobalRouter>().clear_pending_transition();
+                    let _ = with_scope_router(cx, scope, GlobalRouter::clear_pending_transition);
                     warn_log!(
                         "Async guard blocked navigation to '{}': {}",
                         pending.intent.path,
                         reason
                     );
                     // Notify routed views that `is_pending()` flipped from true to false.
-                    redraw_routed_views(cx);
+                    redraw_routed_views_for(cx, scope);
                 }
                 NavigationAction::Redirect { to, .. } => {
-                    let _ = drive_navigation_intent_with_depth(
+                    let _ = drive_navigation_intent_for(
                         cx,
+                        scope,
                         pending.intent.redirect(to),
                         pending.redirect_depth + 1,
                     );
@@ -2479,7 +3002,7 @@ fn drive_pending_navigation(cx: &App) {
             }
         });
     });
-    cx.global::<GlobalRouter>().attach_pending_task(id, task);
+    let _ = with_scope_router(cx, scope, |r| r.attach_pending_task(id, task));
 }
 
 // ============================================================================
@@ -3615,6 +4138,212 @@ mod tests {
             second_started.load(Ordering::SeqCst),
             0,
             "second async guard must not be invoked when the first async guard denies"
+        );
+    }
+
+    #[gpui::test]
+    fn test_multi_window_routers_and_component_caches_are_isolated(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        struct EditorPage {
+            id_log: Arc<Mutex<Vec<(gpui::WindowId, gpui::EntityId)>>>,
+            focus: gpui::FocusHandle,
+            recorded: bool,
+        }
+
+        impl gpui::Render for EditorPage {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<'_, Self>,
+            ) -> impl IntoElement {
+                if !self.recorded {
+                    self.recorded = true;
+                    self.id_log
+                        .lock()
+                        .unwrap()
+                        .push((window.window_handle().window_id(), cx.entity_id()));
+                }
+                let _ = &self.focus;
+                gpui::div().child("editor")
+            }
+        }
+
+        struct WindowShell;
+        impl gpui::Render for WindowShell {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<'_, Self>,
+            ) -> impl IntoElement {
+                crate::widgets::router_view(window, cx)
+            }
+        }
+
+        // Before any router is initialized, fallible APIs return None instead of panicking
+        assert_eq!(cx.read(Navigator::try_current_path), None);
+        assert!(cx.read(|cx| try_router(cx).is_none()));
+        assert!(Route::try_new("//invalid", |_, _, _| gpui::div().into_any_element()).is_err());
+        assert!(Route::try_view("/valid", || gpui::div().into_any_element()).is_ok());
+
+        let log_a = Arc::new(Mutex::new(Vec::new()));
+        let log_b = Arc::new(Mutex::new(Vec::new()));
+
+        let win_a = cx.add_window(|_, _| WindowShell);
+        let win_b = cx.add_window(|_, _| WindowShell);
+        let wid_a = win_a.window_id();
+        let wid_b = win_b.window_id();
+        assert_ne!(wid_a, wid_b);
+
+        let log_a_clone = Arc::clone(&log_a);
+        let log_b_clone = Arc::clone(&log_b);
+        cx.update(|cx| {
+            init_router_for_window(wid_a, cx, |router| {
+                router.add_route(Route::view("/", || gpui::div().child("home-a").into_any_element()));
+                router.add_route(Route::component_with_context(
+                    "/editor",
+                    move |_window, cx| EditorPage {
+                        id_log: Arc::clone(&log_a_clone),
+                        focus: cx.focus_handle(),
+                        recorded: false,
+                    },
+                ));
+                router.add_route(Route::view("/a-only", || gpui::div().into_any_element()));
+            });
+            init_router_for_window(wid_b, cx, |router| {
+                router.add_route(Route::view("/", || gpui::div().child("home-b").into_any_element()));
+                router.add_route(Route::component_with_context(
+                    "/editor",
+                    move |_window, cx| EditorPage {
+                        id_log: Arc::clone(&log_b_clone),
+                        focus: cx.focus_handle(),
+                        recorded: false,
+                    },
+                ));
+                router.add_route(Route::view("/b-only", || gpui::div().into_any_element()));
+            });
+        });
+
+        // Navigate Window A and Window B independently
+        cx.update(|cx| {
+            let _ = Navigator::of_window(wid_a, cx)
+                .push("/editor")
+                .push("/a-only");
+            Navigator::push_for_window(wid_b, cx, "/editor");
+        });
+
+        assert_eq!(
+            cx.read(|cx| Navigator::current_path_for_window(wid_a, cx)),
+            Some("/a-only".to_string())
+        );
+        assert_eq!(
+            cx.read(|cx| Navigator::current_path_for_window(wid_b, cx)),
+            Some("/editor".to_string())
+        );
+
+        // Going back in Window A moves A to /editor without affecting Window B's history
+        cx.update(|cx| Navigator::back_for_window(wid_a, cx));
+        assert_eq!(
+            cx.read(|cx| Navigator::current_path_for_window(wid_a, cx)),
+            Some("/editor".to_string())
+        );
+        assert!(cx.read(|cx| Navigator::can_go_forward_for_window(wid_a, cx)));
+        assert!(!cx.read(|cx| Navigator::can_go_forward_for_window(wid_b, cx)));
+
+        // Draw both windows on "/editor": each must get its own distinct EntityId & FocusHandle
+        let _ = cx.update_window(win_a.into(), |_, window, cx| window.draw(cx).clear(cx));
+        let _ = cx.update_window(win_b.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        let ids_a = log_a.lock().unwrap().clone();
+        let ids_b = log_b.lock().unwrap().clone();
+        assert_eq!(ids_a.len(), 1);
+        assert_eq!(ids_b.len(), 1);
+        assert_eq!(ids_a[0].0, wid_a);
+        assert_eq!(ids_b[0].0, wid_b);
+        assert_ne!(
+            ids_a[0].1, ids_b[0].1,
+            "windows must never share cached component entities or FocusHandles"
+        );
+
+        // Interleaved outlet depth tracking across windows stays isolated
+        crate::resolve::reset_outlet_depth_in(wid_a);
+        crate::resolve::reset_outlet_depth_in(wid_b);
+        assert_eq!(crate::resolve::enter_outlet_in(wid_a), 0);
+        assert_eq!(crate::resolve::enter_outlet_in(wid_a), 1);
+        assert_eq!(crate::resolve::enter_outlet_in(wid_b), 0);
+        assert_eq!(crate::resolve::current_parent_depth_in(wid_a), Some(1));
+        assert_eq!(crate::resolve::current_parent_depth_in(wid_b), Some(0));
+
+        // Cleanup removes Window B's router without touching Window A
+        let removed = cx.update(|cx| remove_window_router(wid_b, cx));
+        assert!(removed.is_some());
+        assert_eq!(
+            cx.read(|cx| Navigator::current_path_for_window(wid_a, cx)),
+            Some("/editor".to_string())
+        );
+        assert_eq!(
+            cx.read(|cx| Navigator::current_path_for_window(wid_b, cx)),
+            None
+        );
+    }
+
+    #[gpui::test]
+    fn test_shared_global_router_still_isolates_component_cache_per_window(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        struct SharedRoutePage {
+            seen: Arc<Mutex<Vec<(gpui::WindowId, gpui::EntityId)>>>,
+            recorded: bool,
+        }
+        impl gpui::Render for SharedRoutePage {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<'_, Self>,
+            ) -> impl IntoElement {
+                if !self.recorded {
+                    self.recorded = true;
+                    self.seen
+                        .lock()
+                        .unwrap()
+                        .push((window.window_handle().window_id(), cx.entity_id()));
+                }
+                gpui::div()
+            }
+        }
+        struct Shell;
+        impl gpui::Render for Shell {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<'_, Self>,
+            ) -> impl IntoElement {
+                crate::widgets::router_view(window, cx)
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(Route::component("/", move || SharedRoutePage {
+                    seen: Arc::clone(&seen_clone),
+                    recorded: false,
+                }));
+            });
+        });
+
+        let w1 = cx.add_window(|_, _| Shell);
+        let w2 = cx.add_window(|_, _| Shell);
+        let _ = cx.update_window(w1.into(), |_, window, cx| window.draw(cx).clear(cx));
+        let _ = cx.update_window(w2.into(), |_, window, cx| window.draw(cx).clear(cx));
+
+        let entries = seen.lock().unwrap().clone();
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].0, entries[1].0);
+        assert_ne!(
+            entries[0].1, entries[1].1,
+            "even under a shared GlobalRouter, component_cache must be partitioned by WindowId"
         );
     }
 }

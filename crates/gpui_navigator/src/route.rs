@@ -323,20 +323,23 @@ fn get_or_create_cached_component<T: Render + 'static>(
     key: String,
     create: impl FnOnce(&mut Window, &mut Context<'_, T>) -> T,
 ) -> AnyElement {
-    // Check the global component cache first (survives across navigations)
-    if let Some(router) = cx.try_global::<crate::context::GlobalRouter>() {
-        if let Some(cached) = router.get_cached_component(&key) {
+    let window_id = window.window_handle().window_id();
+
+    // Check the window's router (falling back to global router) with per-WindowId
+    // component isolation so two windows never share window-bound entities/FocusHandles.
+    if let Some(router) = crate::context::try_router_for_window(cx, window_id) {
+        if let Some(cached) = router.get_cached_component_for_window(window_id, &key) {
             return cached.into_any_element();
         }
     }
 
     // Not cached — create a new entity and cache it without `update_global`,
-    // which would otherwise trigger retained-mode redraws of every GlobalRouter observer.
+    // which would otherwise trigger retained-mode redraws of every observer.
     let entity: gpui::Entity<T> = cx.new(|cx| create(window, cx));
     let view: AnyView = entity.into();
 
-    if let Some(router) = cx.try_global::<crate::context::GlobalRouter>() {
-        router.cache_route_component(route_id, route_path, key, view.clone());
+    if let Some(router) = crate::context::try_router_for_window(cx, window_id) {
+        router.cache_route_component_for_window(window_id, route_id, route_path, key, view.clone());
     }
 
     view.into_any_element()
@@ -446,11 +449,24 @@ impl Route {
     where
         F: Fn(&mut Window, &mut App, &RouteParams) -> AnyElement + Send + Sync + 'static,
     {
-        Self {
+        Self::try_new(path, builder).unwrap_or_else(|err| panic!("Invalid route path: {err}"))
+    }
+
+    /// Create a route with path validation, returning `Err` instead of panicking
+    /// if `path` is invalid.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` if `path` fails [`validate_route_path`].
+    pub fn try_new<F>(path: impl Into<String>, builder: F) -> Result<Self, String>
+    where
+        F: Fn(&mut Window, &mut App, &RouteParams) -> AnyElement + Send + Sync + 'static,
+    {
+        Ok(Self {
             id: next_route_id(),
             component_type_id: None,
             component_uses_params: false,
-            config: RouteConfig::new(path),
+            config: RouteConfig::try_new(path)?,
             builder: Some(Arc::new(builder)),
             children: Vec::new(),
             named_children: HashMap::new(),
@@ -461,7 +477,20 @@ impl Route {
             lifecycle: None,
             #[cfg(feature = "transition")]
             transition: TransitionConfig::default(),
-        }
+        })
+    }
+
+    /// Create a stateless route from a simple view function, returning `Err`
+    /// instead of panicking if `path` is invalid.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` if `path` fails [`validate_route_path`].
+    pub fn try_view(
+        path: impl Into<String>,
+        view: impl Fn() -> AnyElement + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        Self::try_new(path, move |_, _, _| view())
     }
 
     /// Create a stateless route from a simple view function.

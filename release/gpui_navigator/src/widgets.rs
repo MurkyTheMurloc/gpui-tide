@@ -26,9 +26,10 @@
 //!                                     RouterView  Outlet#1   Outlet#2
 //! ```
 
-use crate::context::GlobalRouter;
+use crate::context::{try_router_for_window, GlobalRouter};
 use crate::resolve::{
-    current_outlet_depth, enter_outlet, reset_outlet_depth, resolve_named_outlet, set_parent_depth,
+    current_outlet_depth_in, enter_outlet_in, reset_outlet_depth_in, resolve_named_outlet,
+    set_parent_depth_in,
 };
 use crate::{debug_log, trace_log};
 #[allow(clippy::wildcard_imports)]
@@ -148,20 +149,19 @@ impl RouterOutlet {
     /// Render a named outlet (separate from the enter/exit depth tracking).
     fn render_named(&self, window: &mut Window, cx: &mut Context<'_, Self>) -> AnyElement {
         let name = self.name.as_deref().unwrap_or("");
+        let window_id = window.window_handle().window_id();
 
         // Only read the router here: writing a global while drawing makes
         // retained-mode GPUI rebuild every view that reads it on the next frame.
         let resolved = {
-            let router = cx.try_global::<GlobalRouter>();
-
-            let Some(router) = router else {
-                trace_log!("RouterOutlet: No global router found");
+            let Some(router) = try_router_for_window(cx, window_id) else {
+                trace_log!("RouterOutlet: No router found for window {:?}", window_id);
                 return div().into_any_element();
             };
 
             let resolved = resolve_named_outlet(
                 router.match_stack(),
-                current_outlet_depth(),
+                current_outlet_depth_in(window_id),
                 name,
                 router.current_path(),
             );
@@ -293,39 +293,28 @@ pub fn router_outlet_named<V>(
 
 impl Render for RouterOutlet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        crate::context::note_routed_view(cx.entity_id());
+        let window_id = window.window_handle().window_id();
+        crate::context::note_routed_view_in(window_id, cx.entity_id());
         // Named outlets don't use enter/exit — they resolve separately
         if self.name.is_some() {
             return self.render_named(window, cx);
         }
 
-        // Default outlet: determine depth.
-        //
-        // First render: use enter_outlet() to discover depth from PARENT_DEPTH
-        // thread-local and save it in self.depth for future renders.
-        //
-        // Subsequent renders: use saved depth and just set PARENT_DEPTH for
-        // child outlets. This avoids the thread-local growing stale between
-        // GPUI render frames (Entity components persist across frames).
+        // Default outlet: determine depth (scoped per WindowId).
         let my_depth = if let Some(d) = self.depth {
-            // Already know our depth — just set PARENT_DEPTH for children
-            set_parent_depth(d);
+            set_parent_depth_in(window_id, d);
             d
         } else {
-            // First render — discover depth from thread-local
-            let d = enter_outlet();
+            let d = enter_outlet_in(window_id);
             self.depth = Some(d);
             d
         };
 
-        // Extract data from router without mutating the global during render
-        // (writing a global in render marks every `observe_global::<GlobalRouter>`
-        // observer dirty under retained-mode GPUI).
+        // Extract data from the window's router (falling back to global) without
+        // mutating globals during render.
         let resolved = {
-            let router = cx.try_global::<GlobalRouter>();
-
-            let Some(router) = router else {
-                trace_log!("RouterOutlet: No global router found");
+            let Some(router) = try_router_for_window(cx, window_id) else {
+                trace_log!("RouterOutlet: No router found for window {:?}", window_id);
                 return div().into_any_element();
             };
 
@@ -406,8 +395,9 @@ impl Render for RouterOutlet {
 /// actual leaving page without resurrecting evicted entities into the cache.
 #[cfg(feature = "transition")]
 fn build_exit_element(depth: usize, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    let window_id = window.window_handle().window_id();
     let resolved = {
-        let router = cx.try_global::<GlobalRouter>()?;
+        let router = try_router_for_window(cx, window_id)?;
         if let Some(view) = router.previous_exit_view(depth) {
             return Some(view.into_any_element());
         }
@@ -484,18 +474,19 @@ fn render_with_transition(
 ///
 /// - `name`: `None` for default outlet, `Some("sidebar")` for named outlet
 pub fn render_router_outlet(window: &mut Window, cx: &mut App, name: Option<&str>) -> AnyElement {
-    crate::context::note_routed_view(window.current_view());
+    let window_id = window.window_handle().window_id();
+    crate::context::note_routed_view_in(window_id, window.current_view());
     // Named outlet: resolve separately (no enter/exit)
     if let Some(name) = name {
         // Read-only, as in `RouterOutlet::render_named`.
         let resolved = {
-            let Some(router) = cx.try_global::<GlobalRouter>() else {
+            let Some(router) = try_router_for_window(cx, window_id) else {
                 return div().into_any_element();
             };
 
             let resolved = resolve_named_outlet(
                 router.match_stack(),
-                current_outlet_depth(),
+                current_outlet_depth_in(window_id),
                 name,
                 router.current_path(),
             );
@@ -514,13 +505,11 @@ pub fn render_router_outlet(window: &mut Window, cx: &mut App, name: Option<&str
             .unwrap_or_else(|| div().into_any_element());
     }
 
-    // Default outlet: PARENT_DEPTH determines depth automatically
-    let my_depth = enter_outlet();
+    // Default outlet: window-scoped PARENT_DEPTH determines depth automatically
+    let my_depth = enter_outlet_in(window_id);
 
     let resolved = {
-        let router = cx.try_global::<GlobalRouter>();
-
-        let Some(router) = router else {
+        let Some(router) = try_router_for_window(cx, window_id) else {
             return div().into_any_element();
         };
 
@@ -582,15 +571,14 @@ impl Render for RouterView {
 /// render `match_stack[0]`. Child outlets inside the builder will see
 /// `PARENT_DEPTH = Some(0)` and render at depth 1, 2, 3...
 pub fn router_view<V: 'static>(window: &mut Window, cx: &mut Context<'_, V>) -> AnyElement {
-    crate::context::note_routed_view(cx.entity_id());
-    // Reset to "no parent" — ensures router_view always starts as root
-    reset_outlet_depth();
+    let window_id = window.window_handle().window_id();
+    crate::context::note_routed_view_in(window_id, cx.entity_id());
+    // Reset to "no parent" for this window — ensures router_view always starts as root
+    reset_outlet_depth_in(window_id);
 
     // Extract data from router, then drop borrow
     let resolved = {
-        let router = cx.try_global::<GlobalRouter>();
-
-        let Some(router) = router else {
+        let Some(router) = try_router_for_window(cx, window_id) else {
             return div().child("No router configured").into_any_element();
         };
 
@@ -598,11 +586,12 @@ pub fn router_view<V: 'static>(window: &mut Window, cx: &mut Context<'_, V>) -> 
 
         let Some(root_entry) = stack.root() else {
             let current_path = router.current_path().to_string();
-            // Try custom not-found handler first, fall back to built-in page
+            let theme = router.default_page_theme();
+            // Try custom not-found handler first, fall back to built-in themed page
             if let Some(element) = router.error_handlers().render_not_found(cx, &current_path) {
                 return element;
             }
-            return default_not_found_page(&current_path).into_any_element();
+            return default_not_found_page(&current_path, theme).into_any_element();
         };
 
         debug_log!(
@@ -619,8 +608,8 @@ pub fn router_view<V: 'static>(window: &mut Window, cx: &mut Context<'_, V>) -> 
 
     let (route, params) = resolved;
 
-    // enter_outlet: PARENT_DEPTH=None → depth=0, sets PARENT_DEPTH=Some(0)
-    let _my_depth = enter_outlet();
+    // enter_outlet_in: PARENT_DEPTH[window_id]=None → depth=0, sets Some(0)
+    let _my_depth = enter_outlet_in(window_id);
 
     route
         .build(window, cx, &params)
@@ -725,20 +714,37 @@ impl RouterLink {
         self
     }
 
-    /// Build the link element with the given context
+    /// Build the link element with the given context.
+    ///
+    /// Clicks automatically navigate the link's own window when it has a
+    /// window-scoped router. For multi-window active-state styling, prefer
+    /// [`build_in`](Self::build_in).
     #[must_use]
     pub fn build<V: 'static>(self, cx: &Context<'_, V>) -> Div {
         crate::context::note_routed_view(cx.entity_id());
+        let current_path = Navigator::try_current_path(cx).unwrap_or_default();
+        self.build_with_current(&current_path, cx)
+    }
+
+    /// Build the link element scoped to `window`, reading active state from
+    /// `window`'s router and notifying only `window` on navigation.
+    #[must_use]
+    pub fn build_in<V: 'static>(self, window: &Window, cx: &Context<'_, V>) -> Div {
+        crate::context::note_routed_view_in(window.window_handle().window_id(), cx.entity_id());
+        let current_path = Navigator::current_path_in(window, cx).unwrap_or_default();
+        self.build_with_current(&current_path, cx)
+    }
+
+    fn build_with_current<V: 'static>(self, current_path: &str, cx: &Context<'_, V>) -> Div {
         let path = self.path.clone();
-        let current_path = Navigator::current_path(cx);
-        let is_active = is_link_active(&current_path, &path, self.active_match);
+        let is_active = is_link_active(current_path, &path, self.active_match);
 
         // Navigate on release, like a button: a press that is dragged away
         // and released elsewhere does not navigate.
         let mut link = div().cursor_pointer().on_mouse_up(
             MouseButton::Left,
-            cx.listener(move |_view, _event, _window, cx| {
-                Navigator::push(cx, path.to_string());
+            cx.listener(move |_view, _event, window, cx| {
+                Navigator::push_in(window, cx, path.to_string());
             }),
         );
 
@@ -759,6 +765,7 @@ impl RouterLink {
 /// Create a simple text link with built-in active-state color.
 ///
 /// For more control (custom children, styling), use [`RouterLink`] directly.
+/// For multi-window active state, use [`router_link_in`].
 pub fn router_link<V: 'static>(
     cx: &Context<'_, V>,
     path: impl Into<SharedString>,
@@ -767,22 +774,61 @@ pub fn router_link<V: 'static>(
     let path_str: SharedString = path.into();
     let label_str: SharedString = label.into();
     crate::context::note_routed_view(cx.entity_id());
-    let current_path = Navigator::current_path(cx);
+    let theme = cx
+        .try_global::<GlobalRouter>()
+        .map(GlobalRouter::default_page_theme)
+        .unwrap_or_default();
+    let current_path = Navigator::try_current_path(cx).unwrap_or_default();
     let is_active = is_link_active(&current_path, &path_str, ActiveMatch::Exact);
 
     div()
         .cursor_pointer()
         .text_color(if is_active {
-            rgb(0x21_96_f3)
+            theme.link_active
         } else {
-            rgb(0x33_33_33)
+            theme.link_inactive
         })
-        .hover(|this| this.text_color(rgb(0x21_96_f3)))
+        .hover(move |this| this.text_color(theme.link_active))
         .child(label_str)
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(move |_view, _event, _window, cx| {
-                Navigator::push(cx, path_str.to_string());
+            cx.listener(move |_view, _event, window, cx| {
+                Navigator::push_in(window, cx, path_str.to_string());
+            }),
+        )
+}
+
+/// Window-scoped variant of [`router_link`] that reads active state and theme
+/// from `window`'s router.
+pub fn router_link_in<V: 'static>(
+    window: &Window,
+    cx: &Context<'_, V>,
+    path: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+) -> Div {
+    let window_id = window.window_handle().window_id();
+    let path_str: SharedString = path.into();
+    let label_str: SharedString = label.into();
+    crate::context::note_routed_view_in(window_id, cx.entity_id());
+    let theme = try_router_for_window(cx, window_id)
+        .map(GlobalRouter::default_page_theme)
+        .unwrap_or_default();
+    let current_path = Navigator::current_path_in(window, cx).unwrap_or_default();
+    let is_active = is_link_active(&current_path, &path_str, ActiveMatch::Exact);
+
+    div()
+        .cursor_pointer()
+        .text_color(if is_active {
+            theme.link_active
+        } else {
+            theme.link_inactive
+        })
+        .hover(move |this| this.text_color(theme.link_active))
+        .child(label_str)
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |_view, _event, window, cx| {
+                Navigator::push_in(window, cx, path_str.to_string());
             }),
         )
 }
@@ -791,9 +837,44 @@ pub fn router_link<V: 'static>(
 // Default Pages System
 // ============================================================================
 
+/// Theme palette for built-in fallback pages (404, loading, error) and `router_link`.
+///
+/// Applications such as ViDesktop can populate this from their active Stylix /
+/// `vi-ui` theme via [`GlobalRouter::set_default_page_theme`] or
+/// [`DefaultPages::with_theme`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DefaultPageTheme {
+    /// Page background color.
+    pub background: Hsla,
+    /// Primary heading text color.
+    pub heading: Hsla,
+    /// Body / detail text color.
+    pub body: Hsla,
+    /// Secondary / muted caption text color.
+    pub muted: Hsla,
+    /// Active and hover color for [`router_link`].
+    pub link_active: Hsla,
+    /// Inactive color for [`router_link`].
+    pub link_inactive: Hsla,
+}
+
+impl Default for DefaultPageTheme {
+    fn default() -> Self {
+        Self {
+            background: rgb(0x1e_1e_1e).into(),
+            heading: rgb(0xff_ff_ff).into(),
+            body: rgb(0xcc_cc_cc).into(),
+            muted: rgb(0x88_88_88).into(),
+            link_active: rgb(0x21_96_f3).into(),
+            link_inactive: rgb(0x33_33_33).into(),
+        }
+    }
+}
+
 /// Configurable fallback pages for 404, loading, and error states.
 ///
-/// Register custom renderers or fall back to the built-in minimalist pages.
+/// Register custom renderers, customize built-in colors with [`with_theme`](Self::with_theme),
+/// or fall back to the built-in minimalist pages.
 ///
 /// # Examples
 ///
@@ -811,6 +892,8 @@ pub struct DefaultPages {
     /// Custom error page builder
     #[allow(clippy::type_complexity)]
     pub error: Option<Box<dyn Fn(&str) -> AnyElement + Send + Sync>>,
+    /// Color palette used by the built-in fallback pages.
+    pub theme: DefaultPageTheme,
 }
 
 impl DefaultPages {
@@ -820,7 +903,14 @@ impl DefaultPages {
             not_found: None,
             loading: None,
             error: None,
+            theme: DefaultPageTheme::default(),
         }
+    }
+
+    /// Override the color palette used by built-in fallback pages.
+    pub const fn with_theme(mut self, theme: DefaultPageTheme) -> Self {
+        self.theme = theme;
+        self
     }
 
     /// Set custom 404 not found page
@@ -853,24 +943,26 @@ impl DefaultPages {
     /// Render 404 not found page (custom or default)
     #[must_use]
     pub fn render_not_found(&self) -> AnyElement {
-        self.not_found
-            .as_ref()
-            .map_or_else(|| default_not_found_page("").into_any_element(), |b| b())
+        self.not_found.as_ref().map_or_else(
+            || default_not_found_page("", self.theme).into_any_element(),
+            |b| b(),
+        )
     }
 
     /// Render loading page (custom or default)
     #[must_use]
     pub fn render_loading(&self) -> AnyElement {
-        self.loading
-            .as_ref()
-            .map_or_else(|| default_loading_page().into_any_element(), |b| b())
+        self.loading.as_ref().map_or_else(
+            || default_loading_page(self.theme).into_any_element(),
+            |b| b(),
+        )
     }
 
     /// Render error page (custom or default)
     #[must_use]
     pub fn render_error(&self, message: &str) -> AnyElement {
         self.error.as_ref().map_or_else(
-            || default_error_page(message).into_any_element(),
+            || default_error_page(message, self.theme).into_any_element(),
             |b| b(message),
         )
     }
@@ -887,78 +979,78 @@ impl Default for DefaultPages {
 // ============================================================================
 
 /// Built-in minimalist 404 page
-fn default_not_found_page(path: &str) -> impl IntoElement {
+fn default_not_found_page(path: &str, theme: DefaultPageTheme) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .size_full()
-        .bg(rgb(0x1e_1e_1e))
+        .bg(theme.background)
         .p_8()
         .gap_6()
         .child(
             div()
                 .text_3xl()
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xff_ff_ff))
+                .text_color(theme.heading)
                 .child("404 — Page Not Found"),
         )
         .child(
             div()
                 .text_base()
-                .text_color(rgb(0xcc_cc_cc))
+                .text_color(theme.body)
                 .child(format!("No route matches: {path}")),
         )
 }
 
 /// Built-in minimalist loading page
-fn default_loading_page() -> impl IntoElement {
+fn default_loading_page(theme: DefaultPageTheme) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .size_full()
-        .bg(rgb(0x1e_1e_1e))
+        .bg(theme.background)
         .gap_4()
         .child(
             div()
                 .text_xl()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0xff_ff_ff))
+                .text_color(theme.heading)
                 .child("Loading..."),
         )
         .child(
             div()
                 .text_sm()
-                .text_color(rgb(0x88_88_88))
+                .text_color(theme.muted)
                 .child("Please wait"),
         )
 }
 
 /// Built-in minimalist error page
-fn default_error_page(message: &str) -> impl IntoElement {
+fn default_error_page(message: &str, theme: DefaultPageTheme) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .size_full()
-        .bg(rgb(0x1e_1e_1e))
+        .bg(theme.background)
         .p_8()
         .gap_6()
         .child(
             div()
                 .text_2xl()
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xff_ff_ff))
+                .text_color(theme.heading)
                 .child("Something Went Wrong"),
         )
         .child(
             div()
                 .text_base()
-                .text_color(rgb(0xcc_cc_cc))
+                .text_color(theme.body)
                 .text_center()
                 .max_w(px(500.))
                 .line_height(relative(1.6))
@@ -993,6 +1085,16 @@ fn default_error_page(message: &str) -> impl IntoElement {
 /// }
 /// ```
 pub fn router_debug_panel(cx: &App) -> Div {
+    render_debug_panel_for(cx.try_global::<GlobalRouter>())
+}
+
+/// Window-scoped variant of [`router_debug_panel`] showing the state of
+/// `window`'s router (falling back to the global router).
+pub fn router_debug_panel_in(window: &Window, cx: &App) -> Div {
+    render_debug_panel_for(try_router_for_window(cx, window.window_handle().window_id()))
+}
+
+fn render_debug_panel_for(router: Option<&GlobalRouter>) -> Div {
     let panel = div()
         .flex()
         .flex_col()
@@ -1003,7 +1105,7 @@ pub fn router_debug_panel(cx: &App) -> Div {
         .bg(rgba(0x0000_00cc))
         .text_color(rgb(0x00e0_e0e0));
 
-    let Some(router) = cx.try_global::<GlobalRouter>() else {
+    let Some(router) = router else {
         return panel.child("router: not initialized");
     };
 
