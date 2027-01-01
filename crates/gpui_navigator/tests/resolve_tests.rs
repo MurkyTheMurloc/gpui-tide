@@ -443,3 +443,32 @@ fn test_empty_match_stack() {
     assert!(stack.max_depth().is_none());
     assert!(stack.params().is_empty());
 }
+
+#[test]
+fn test_match_stack_arc_clone_and_consumed_segments() {
+    let routes = vec![Arc::new(
+        Route::new("/api/v1", dummy).children(vec![Arc::new(Route::new("users/:id", dummy))]),
+    )];
+
+    let stack = resolve_match_stack(&routes, "/api/v1/users/42");
+    assert_eq!(stack.len(), 2);
+    assert_eq!(stack.at_depth(0).unwrap().consumed_segments, 2);
+    assert_eq!(stack.at_depth(1).unwrap().consumed_segments, 4);
+
+    // Cloning MatchStack shares the same Arc<[MatchEntry]> slice (O(1))
+    let cloned = stack.clone();
+    assert!(std::ptr::eq(stack.entries().as_ptr(), cloned.entries().as_ptr()));
+}
+
+#[test]
+fn test_try_index_route_enforces_max_depth() {
+    // Build a chain of 25 nested empty-path index routes (exceeds MAX_DEPTH = 16)
+    let mut deepest = Route::new("", dummy);
+    for _ in 0..24 {
+        deepest = Route::new("", dummy).children(vec![Arc::new(deepest)]);
+    }
+    let routes = vec![Arc::new(deepest)];
+
+    let stack = resolve_match_stack(&routes, "/");
+    assert_eq!(stack.len(), 16, "try_index_route must cap depth at MAX_DEPTH (16)");
+}

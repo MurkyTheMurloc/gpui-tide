@@ -497,12 +497,30 @@ impl History {
 
     /// Restore history from a previously saved set of entries and cursor position.
     ///
+    /// Enforces `max_size` when configured, trimming oldest entries before
+    /// `current` first and excess forward entries thereafter so `current`
+    /// remains valid and points to the restored cursor entry.
+    ///
     /// No-op if `entries` is empty or `current >= entries.len()`.
-    pub fn restore(&mut self, entries: Vec<HistoryEntry>, current: usize) {
-        if !entries.is_empty() && current < entries.len() {
-            self.entries = entries;
-            self.current = current;
+    pub fn restore(&mut self, mut entries: Vec<HistoryEntry>, mut current: usize) {
+        if entries.is_empty() || current >= entries.len() {
+            return;
         }
+
+        if self.max_size > 0 && entries.len() > self.max_size {
+            let excess = entries.len() - self.max_size;
+            let drop_front = excess.min(current);
+            if drop_front > 0 {
+                entries.drain(0..drop_front);
+                current -= drop_front;
+            }
+            if entries.len() > self.max_size {
+                entries.truncate(self.max_size);
+            }
+        }
+
+        self.entries = entries;
+        self.current = current;
     }
 
     /// Enforce maximum size limit
@@ -661,6 +679,44 @@ mod tests {
         assert_eq!(history.current_path(), "/page1");
         assert!(history.can_go_back());
         assert!(history.can_go_forward());
+    }
+
+    #[test]
+    fn test_history_restore_enforces_max_size_and_preserves_cursor() {
+        let make_entries = || {
+            vec![
+                HistoryEntry::new("/0".to_string()),
+                HistoryEntry::new("/1".to_string()),
+                HistoryEntry::new("/2".to_string()),
+                HistoryEntry::new("/3".to_string()),
+                HistoryEntry::new("/4".to_string()),
+            ]
+        };
+
+        // Cursor near the end: drops oldest entries before cursor
+        let mut h = History::with_max_size("/".to_string(), 3);
+        h.restore(make_entries(), 3);
+        assert_eq!(h.len(), 3);
+        assert_eq!(h.current_index(), 1);
+        assert_eq!(h.current_path(), "/3");
+        assert_eq!(h.entries()[0].path, "/2");
+        assert_eq!(h.entries()[2].path, "/4");
+
+        // Cursor near the front: drops oldest up to cursor, then trims forward entries
+        let mut h2 = History::with_max_size("/".to_string(), 3);
+        h2.restore(make_entries(), 1);
+        assert_eq!(h2.len(), 3);
+        assert_eq!(h2.current_index(), 0);
+        assert_eq!(h2.current_path(), "/1");
+        assert_eq!(h2.entries()[1].path, "/2");
+        assert_eq!(h2.entries()[2].path, "/3");
+
+        // Cursor at 0: keeps first max_size entries with cursor still at 0
+        let mut h3 = History::with_max_size("/".to_string(), 3);
+        h3.restore(make_entries(), 0);
+        assert_eq!(h3.len(), 3);
+        assert_eq!(h3.current_index(), 0);
+        assert_eq!(h3.current_path(), "/0");
     }
 
     #[test]

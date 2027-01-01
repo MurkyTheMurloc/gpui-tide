@@ -2,7 +2,9 @@
 //!
 //! Provides macros that dispatch to either the [`log`](https://docs.rs/log)
 //! or [`tracing`](https://docs.rs/tracing) crate depending on which feature
-//! is enabled. The two features are **mutually exclusive** — enable at most one.
+//! is enabled. If both features are enabled simultaneously (for example via
+//! Cargo feature unification), `tracing` takes precedence so messages are
+//! never emitted twice.
 //!
 //! | Feature    | Backend         | Default |
 //! |------------|-----------------|---------|
@@ -31,70 +33,70 @@
 
 /// Emit a **trace**-level log message.
 ///
-/// Dispatches to `log::trace!` or `tracing::trace!` depending on the
-/// enabled feature flag. Accepts `format!`-style arguments.
+/// Dispatches to `tracing::trace!` if the `tracing` feature is enabled,
+/// otherwise to `log::trace!` when `log` is enabled.
 #[macro_export]
 macro_rules! trace_log {
     ($($arg:tt)*) => {
         #[cfg(feature = "tracing")]
         ::tracing::trace!($($arg)*);
-        #[cfg(feature = "log")]
+        #[cfg(all(feature = "log", not(feature = "tracing")))]
         ::log::trace!($($arg)*);
     };
 }
 
 /// Emit a **debug**-level log message.
 ///
-/// Dispatches to `log::debug!` or `tracing::debug!` depending on the
-/// enabled feature flag. Accepts `format!`-style arguments.
+/// Dispatches to `tracing::debug!` if the `tracing` feature is enabled,
+/// otherwise to `log::debug!` when `log` is enabled.
 #[macro_export]
 macro_rules! debug_log {
     ($($arg:tt)*) => {
         #[cfg(feature = "tracing")]
         ::tracing::debug!($($arg)*);
-        #[cfg(feature = "log")]
+        #[cfg(all(feature = "log", not(feature = "tracing")))]
         ::log::debug!($($arg)*);
     };
 }
 
 /// Emit an **info**-level log message.
 ///
-/// Dispatches to `log::info!` or `tracing::info!` depending on the
-/// enabled feature flag. Accepts `format!`-style arguments.
+/// Dispatches to `tracing::info!` if the `tracing` feature is enabled,
+/// otherwise to `log::info!` when `log` is enabled.
 #[macro_export]
 macro_rules! info_log {
     ($($arg:tt)*) => {
         #[cfg(feature = "tracing")]
         ::tracing::info!($($arg)*);
-        #[cfg(feature = "log")]
+        #[cfg(all(feature = "log", not(feature = "tracing")))]
         ::log::info!($($arg)*);
     };
 }
 
 /// Emit a **warn**-level log message.
 ///
-/// Dispatches to `log::warn!` or `tracing::warn!` depending on the
-/// enabled feature flag. Accepts `format!`-style arguments.
+/// Dispatches to `tracing::warn!` if the `tracing` feature is enabled,
+/// otherwise to `log::warn!` when `log` is enabled.
 #[macro_export]
 macro_rules! warn_log {
     ($($arg:tt)*) => {
         #[cfg(feature = "tracing")]
         ::tracing::warn!($($arg)*);
-        #[cfg(feature = "log")]
+        #[cfg(all(feature = "log", not(feature = "tracing")))]
         ::log::warn!($($arg)*);
     };
 }
 
 /// Emit an **error**-level log message.
 ///
-/// Dispatches to `log::error!` or `tracing::error!` depending on the
-/// enabled feature flag. Accepts `format!`-style arguments.
+/// Dispatches to `tracing::error!` if the `tracing` feature is enabled,
+/// otherwise to `log::error!` when `log` is enabled.
 #[macro_export]
 macro_rules! error_log {
     ($($arg:tt)*) => {
         #[cfg(feature = "tracing")]
         ::tracing::error!($($arg)*);
-        #[cfg(feature = "log")]
+        #[cfg(all(feature = "log", not(feature = "tracing")))]
         ::log::error!($($arg)*);
     };
 }
