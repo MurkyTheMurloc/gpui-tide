@@ -78,11 +78,11 @@ use std::{
 /// Whether virtual lists get scroll layers.
 pub(crate) const LIST_LAYERS: bool = true;
 
-/// Whether a virtual list may use its layer this frame: layers are active,
-/// and accessibility is not, as a list's layer holds rows its viewport
-/// does not show, which would be in the accessibility tree.
+/// Whether a virtual list may use its layer this frame: scroll layers stay
+/// active under accessibility too, with only viewport-visible rows emitted
+/// into the AccessKit tree (excluding overscan).
 fn list_layers_active(window: &Window, cx: &App) -> bool {
-    active(window, cx) && !window.a11y.is_active()
+    active(window, cx)
 }
 
 /// The rows of a list's layer, and what the frame being drawn does with
@@ -270,6 +270,10 @@ struct Row {
     hovers: Vec<(HitboxId, bool)>,
     /// What prepainting the row added to the frame last drawn.
     prepaint: Range<PrepaintStateIndex>,
+    /// What prepainting the row added to the accessibility tree, if
+    /// accessibility was active when the row was painted. Replayed only while
+    /// the row is viewport-visible.
+    a11y: Option<Rc<crate::fast::a11y::A11yStretch>>,
     /// What painting the row added to the frame last drawn, the scene aside.
     paint: Range<PaintIndex>,
     /// Whether the row keeps element states.
@@ -383,9 +387,16 @@ struct RowsFrame {
     /// What prepainting each row painted into the layer added to the frame.
     row_prepaints: Vec<RowPrepaint>,
     /// The row being prepainted, where it began, how many hitbox masks
-    /// the layer had noted then, where the log of the entities read was and
-    /// how many writes had been made.
-    open_row: Option<(usize, PrepaintStateIndex, usize, usize, u64)>,
+    /// the layer had noted then, where the log of the entities read was,
+    /// how many writes had been made, and the accessibility checkpoint.
+    open_row: Option<(
+        usize,
+        PrepaintStateIndex,
+        usize,
+        usize,
+        u64,
+        Option<crate::fast::a11y::A11yCheckpoint>,
+    )>,
     /// Where the log of the entities read stood when the recording of what
     /// the rows read began, and where in it the reads of the rows the layer
     /// keeps were told again. See [`finish_prepaint`].
@@ -446,6 +457,8 @@ struct RowPrepaint {
     entities: Rc<[EntityId]>,
     /// The writes laying out and prepainting the row made: the row's own.
     writes: Vec<(u64, u64)>,
+    /// What prepainting the row emitted to the accessibility tree.
+    a11y: Option<Rc<crate::fast::a11y::A11yStretch>>,
 }
 
 /// A list's rows being painted.
@@ -663,7 +676,11 @@ fn sort_rows(
             stale.extend(
                 rows.rows
                     .range(visible.clone())
-                    .filter(|(_, row)| row.dropped || row.suspect)
+                    .filter(|(_, row)| {
+                        row.dropped
+                            || row.suspect
+                            || crate::fast::a11y::layer_needs_repaint(window, row.a11y.as_deref())
+                    })
                     .map(|(ix, _)| *ix),
             );
             // A row whose reads changed is rendered again wherever it lies,
@@ -1436,6 +1453,7 @@ fn prepainting_frame(window: &mut Window, list: Option<usize>) -> Option<&mut Ro
 /// is not.
 fn begin_row(window: &mut Window, list: Option<usize>, ix: usize) -> bool {
     let start = window.prepaint_index();
+    let a11y_cp = crate::fast::a11y::checkpoint(window);
     let masks = window
         .fast_layers
         .painting
@@ -1453,6 +1471,7 @@ fn begin_row(window: &mut Window, list: Option<usize>, ix: usize) -> bool {
         masks,
         reads_len(),
         crate::fast::dependencies::write_generation_now(),
+        a11y_cp,
     ));
     true
 }
@@ -1474,7 +1493,8 @@ fn end_row(window: &mut Window, list: Option<usize>) {
     else {
         return;
     };
-    let Some((row, start, masks_start, reads_start, writes_start)) = frame.open_row.take() else {
+    let Some((row, start, masks_start, reads_start, writes_start, a11y_cp)) = frame.open_row.take()
+    else {
         return;
     };
     let masks = all_masks
@@ -1534,16 +1554,26 @@ fn end_row(window: &mut Window, list: Option<usize>) {
         .filter(|state| seen.insert(*state))
         .cloned()
         .collect();
-    frame.row_prepaints.push(RowPrepaint {
-        row,
-        range: start..end,
-        masks,
-        layout_keys,
-        layout_states,
-        reads,
-        entities: Rc::from([]),
-        writes,
-    });
+    let range = start..end;
+    let a11y = crate::fast::a11y::capture_and_rollback(window, &range, a11y_cp);
+    if let Some(frame) = window
+        .fast_layers
+        .layers
+        .get_mut(&id)
+        .and_then(|layer| layer.rows.frame.as_mut())
+    {
+        frame.row_prepaints.push(RowPrepaint {
+            row,
+            range,
+            masks,
+            layout_keys,
+            layout_states,
+            reads,
+            entities: Rc::from([]),
+            writes,
+            a11y,
+        });
+    }
 }
 
 /// Where what laying out a row adds to the frame and the logs starts, as
@@ -1679,9 +1709,46 @@ pub(crate) fn end_rows(
     finish_prepaint(window, cx, &painting.id);
 }
 
+/// Replays accessibility stretches strictly for viewport-visible rows in
+/// ascending row order so overscan rows never appear in the AccessKit tree.
+fn emit_visible_a11y(window: &mut Window, id: &GlobalElementId) {
+    if !window.a11y.is_active() {
+        return;
+    }
+    let scale_factor = window.scale_factor();
+    let to_emit: Vec<(Rc<crate::fast::a11y::A11yStretch>, Point<Pixels>)> = {
+        let Some(layer) = window.fast_layers.layers.get(id) else {
+            return;
+        };
+        let Some(frame) = layer.rows.frame.as_ref() else {
+            return;
+        };
+        let mut out = Vec::with_capacity(frame.visible.len());
+        for ix in frame.visible.clone() {
+            if frame.leaving.contains(&ix) {
+                continue;
+            }
+            if let Some(prepainted) = frame.row_prepaints.iter().rev().find(|p| p.row == ix) {
+                if let Some(stretch) = &prepainted.a11y {
+                    out.push((Rc::clone(stretch), Point::default()));
+                }
+            } else if let Some(row) = layer.rows.rows.get(&ix)
+                && let Some(stretch) = &row.a11y
+            {
+                out.push((Rc::clone(stretch), row.delta(frame.translation, scale_factor)));
+            }
+        }
+        out
+    };
+    for (stretch, delta) in to_emit {
+        crate::fast::a11y::carry(window, Some(&stretch), delta);
+    }
+}
+
 /// Ends the prepaint of the rows of the list `id`: what it added to the
 /// frame and read is the frame's.
 fn finish_prepaint(window: &mut Window, cx: &mut App, id: &GlobalElementId) {
+    emit_visible_a11y(window, id);
     policy::note_surfaces_placed(window, id);
     let end = window.prepaint_index();
     let Some(frame) = frame_mut(window, id) else {
@@ -2988,7 +3055,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
         let (tile_hashes, reach) = part_tile_hashes(&row_operations, paint::TILE_SIZE);
         let mut scene = Scene::default();
         scene.paint_operations = row_operations;
-        let (prepaint, hitboxes, layout_keys, layout_states, read, prepaint_writes) =
+        let (prepaint, a11y, hitboxes, layout_keys, layout_states, read, prepaint_writes) =
             match row_prepaints.iter_mut().rev().find(|p| p.row == span.row) {
                 Some(prepainted) => {
                     let range = &prepainted.range;
@@ -3004,6 +3071,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
                     }
                     (
                         range.clone(),
+                        prepainted.a11y.take(),
                         hitboxes,
                         mem::take(&mut prepainted.layout_keys),
                         mem::take(&mut prepainted.layout_states),
@@ -3019,6 +3087,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
                     let end = frame.prepaint_range.end.clone();
                     (
                         end.clone()..end,
+                        None,
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
@@ -3067,6 +3136,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
                 dependencies,
                 views,
                 prepaint,
+                a11y,
                 paint: span.paint,
                 suspect: false,
                 dropped: false,

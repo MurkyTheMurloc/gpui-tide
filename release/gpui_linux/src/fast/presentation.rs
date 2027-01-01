@@ -1,3 +1,4 @@
+// Modified by Longbridge for gpui-fast.
 //! Wayland `wp_presentation` / `wp_presentation_feedback` binding for `GPUI_FRAME_STATS`.
 //!
 //! When `GPUI_FRAME_STATS` is unset, `request_feedback` is a single `LazyLock` check
