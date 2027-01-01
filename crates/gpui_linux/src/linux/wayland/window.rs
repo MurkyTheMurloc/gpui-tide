@@ -1318,8 +1318,11 @@ impl WaylandWindowStatePtr {
 
     pub fn handle_fractional_scale_event(&self, event: wp_fractional_scale_v1::Event) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            self.rescale(scale as f32 / 120.0);
-            self.request_redraw();
+            let fast_new_scale = scale as f32 / 120.0;
+            if crate::fast::wayland_fixes::scale_changed(self.state.borrow().scale, fast_new_scale) {
+                self.rescale(fast_new_scale);
+                self.request_redraw();
+            }
         }
     }
 
@@ -1524,9 +1527,12 @@ impl WaylandWindowStatePtr {
                 state.outputs.insert(id, output.clone());
 
                 let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
+                let fast_prev_subpixel = state.display.as_ref().and_then(|(_, o)| o.subpixel);
+                let fast_prev_scale = state.scale;
                 let scale = state.primary_output_scale();
                 let display_changed =
                     state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
+                let fast_cur_subpixel = state.display.as_ref().and_then(|(_, o)| o.subpixel);
                 state.update_subpixel_layout();
 
                 // We use `PreferredBufferScale` instead to set the scale if it's available
@@ -1540,15 +1546,26 @@ impl WaylandWindowStatePtr {
                 if display_changed {
                     self.report_display_changed();
                 }
-                self.request_redraw();
+                if crate::fast::wayland_fixes::surface_output_needs_redraw(
+                    display_changed,
+                    fast_prev_subpixel,
+                    fast_cur_subpixel,
+                    fast_prev_scale,
+                    self.state.borrow().scale,
+                ) {
+                    self.request_redraw();
+                }
             }
             wl_surface::Event::Leave { output } => {
                 state.outputs.remove(&output.id());
 
                 let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
+                let fast_prev_subpixel = state.display.as_ref().and_then(|(_, o)| o.subpixel);
+                let fast_prev_scale = state.scale;
                 let scale = state.primary_output_scale();
                 let display_changed =
                     state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
+                let fast_cur_subpixel = state.display.as_ref().and_then(|(_, o)| o.subpixel);
                 state.update_subpixel_layout();
 
                 // We use `PreferredBufferScale` instead to set the scale if it's available
@@ -1562,11 +1579,21 @@ impl WaylandWindowStatePtr {
                 if display_changed {
                     self.report_display_changed();
                 }
-                self.request_redraw();
+                if crate::fast::wayland_fixes::surface_output_needs_redraw(
+                    display_changed,
+                    fast_prev_subpixel,
+                    fast_cur_subpixel,
+                    fast_prev_scale,
+                    self.state.borrow().scale,
+                ) {
+                    self.request_redraw();
+                }
             }
             wl_surface::Event::PreferredBufferScale { factor } => {
                 // We use `WpFractionalScale` instead to set the scale if it's available
-                if state.globals.fractional_scale_manager.is_none() {
+                if state.globals.fractional_scale_manager.is_none()
+                    && crate::fast::wayland_fixes::scale_changed(state.scale, factor as f32)
+                {
                     state.surface.set_buffer_scale(factor);
                     drop(state);
                     self.rescale(factor as f32);
@@ -1672,6 +1699,14 @@ impl WaylandWindowStatePtr {
 
     pub fn rescale(&self, scale: f32) {
         self.set_size_and_scale(None, Some(scale));
+    }
+
+    pub(crate) fn fast_refresh_interval(&self) -> Option<std::time::Duration> {
+        self.state
+            .borrow()
+            .display
+            .as_ref()
+            .and_then(|(_, output)| output.refresh_interval)
     }
 
     pub fn close(&self) {
