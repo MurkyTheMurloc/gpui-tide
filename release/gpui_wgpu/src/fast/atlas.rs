@@ -84,17 +84,44 @@ fn collect_scene_tiles(scene: &Scene, out: &mut FxHashSet<TileRef>) {
     }
 }
 
+fn record_atlas_stats(atlas: &WgpuAtlas, globals_capacity: usize) {
+    let lock = atlas.0.lock();
+    let pages = [
+        AtlasTextureKind::Monochrome,
+        AtlasTextureKind::Subpixel,
+        AtlasTextureKind::Polychrome,
+    ]
+    .into_iter()
+    .map(|kind| {
+        lock.backend.storage[kind]
+            .textures
+            .iter()
+            .filter(|t| t.is_some())
+            .count()
+    })
+    .sum();
+    let tiles = lock.fast_total_tile_count();
+    drop(lock);
+    gpui::frame_stats::record_renderer_stats(pages, tiles, globals_capacity);
+}
+
 impl AtlasEvictor {
-    /// Records tiles referenced by `scene` and evicts stale glyph/SVG tiles when safe.
-    pub(crate) fn after_render(&mut self, atlas: &WgpuAtlas, scene: &Scene) {
+    /// Records tiles referenced by `scene`, evicts stale glyph/SVG tiles when safe,
+    /// and reports atlas/globals gauges when `GPUI_FRAME_STATS` is enabled.
+    pub(crate) fn after_render(&mut self, atlas: &WgpuAtlas, scene: &Scene, globals_capacity: usize) {
         self.in_use.clear();
         collect_scene_tiles(scene, &mut self.in_use);
+
+        let stats_enabled = gpui::frame_stats::enabled();
 
         // When scroll layers are active, off-screen layer records in GPUI may still
         // reference tiles not present in this frame's `scene`. Wait until idle (when
         // `TileCache::clear` has dropped scroll layers) or a layer-free frame (e.g.
         // immediately after a scale switch, which invalidates all scroll layers).
         if !scene.layers.frames.is_empty() {
+            if stats_enabled {
+                record_atlas_stats(atlas, globals_capacity);
+            }
             return;
         }
 
@@ -102,6 +129,25 @@ impl AtlasEvictor {
         lock.fast_evict_other_scale_glyphs(&self.in_use);
         if lock.fast_glyph_svg_count() > ACTIVE_SOFT_CAP {
             lock.fast_evict_lru_glyphs_and_svgs(&self.in_use, ACTIVE_TARGET);
+        }
+        if stats_enabled {
+            let pages = [
+                AtlasTextureKind::Monochrome,
+                AtlasTextureKind::Subpixel,
+                AtlasTextureKind::Polychrome,
+            ]
+            .into_iter()
+            .map(|kind| {
+                lock.backend.storage[kind]
+                    .textures
+                    .iter()
+                    .filter(|t| t.is_some())
+                    .count()
+            })
+            .sum();
+            let tiles = lock.fast_total_tile_count();
+            drop(lock);
+            gpui::frame_stats::record_renderer_stats(pages, tiles, globals_capacity);
         }
     }
 

@@ -29,7 +29,7 @@ pub(crate) struct WgpuAtlasTextures {
     queue: Arc<wgpu::Queue>,
     max_texture_size: u32,
     color_texture_format: wgpu::TextureFormat,
-    storage: WgpuAtlasStorage,
+    pub(crate) storage: WgpuAtlasStorage, // crate::fast::atlas reads page counts
     next_texture_generation: u64,
 }
 
@@ -277,7 +277,7 @@ impl WgpuAtlasTextures {
 }
 
 #[derive(Default)]
-struct WgpuAtlasStorage {
+pub(crate) struct WgpuAtlasStorage { // crate::fast::atlas reads page counts
     monochrome_textures: AtlasTextureList<WgpuAtlasTexture>,
     subpixel_textures: AtlasTextureList<WgpuAtlasTexture>,
     polychrome_textures: AtlasTextureList<WgpuAtlasTexture>,
@@ -313,7 +313,7 @@ impl WgpuAtlasStorage {
     }
 }
 
-struct WgpuAtlasTexture {
+pub(crate) struct WgpuAtlasTexture { // crate::fast::atlas reads page counts
     id: AtlasTextureId,
     generation: u64,
     allocator: BucketedAtlasAllocator,
