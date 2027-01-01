@@ -372,13 +372,25 @@ impl Render for RouterOutlet {
 }
 
 /// Build exit content from the previous match stack (old route at same depth).
+///
+/// For `Route::component*` routes, returns the snapshotted departing `AnyView`
+/// captured before `keep_alive(false)` eviction so exit transitions render the
+/// actual leaving page without resurrecting evicted entities into the cache.
 #[cfg(feature = "transition")]
 fn build_exit_element(depth: usize, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
-    let router = cx.try_global::<GlobalRouter>()?;
-    let prev = router.previous_stack()?;
-    let entry = prev.at_depth(depth)?;
-    let route = std::sync::Arc::clone(&entry.route);
-    let params = entry.params.clone();
+    let resolved = {
+        let router = cx.try_global::<GlobalRouter>()?;
+        if let Some(view) = router.previous_exit_view(depth) {
+            return Some(view.into_any_element());
+        }
+        let prev = router.previous_stack()?;
+        let entry = prev.at_depth(depth)?;
+        if entry.route.component_type_id.is_some() {
+            return None;
+        }
+        (std::sync::Arc::clone(&entry.route), entry.params.clone())
+    };
+    let (route, params) = resolved;
     route.build(window, cx, &params)
 }
 
