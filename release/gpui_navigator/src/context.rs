@@ -43,7 +43,7 @@ use crate::{
 };
 use gpui::{AnyView, App, BorrowAppContext, Global};
 use std::borrow::BorrowMut;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -137,6 +137,11 @@ pub struct GlobalRouter {
     /// Previous match stack — used for transition exit animations.
     #[cfg(feature = "transition")]
     previous_stack: Option<MatchStack>,
+    /// Cached departing component views snapshotted before `keep_alive(false)`
+    /// eviction, keyed by depth, so exit transitions render the leaving page
+    /// without resurrecting it into `component_cache`.
+    #[cfg(feature = "transition")]
+    previous_exit_views: HashMap<usize, AnyView>,
     #[cfg(feature = "cache")]
     nested_cache: RouteCache,
     named_routes: NamedRouteRegistry,
@@ -148,11 +153,11 @@ pub struct GlobalRouter {
     /// user navigates away and back.
     ///
     /// Capped at `component_cache_capacity` entries; the least recently
-    /// rendered entry is evicted when the limit is reached.
+    /// rendered entry is evicted in O(1) when the limit is reached.
     component_cache: HashMap<String, CachedComponent>,
     component_cache_capacity: usize,
-    /// Logical clock for LRU bookkeeping of `component_cache`.
-    cache_clock: Cell<u64>,
+    /// O(1) doubly-linked-list recency order for `component_cache`.
+    component_lru: RefCell<ComponentLru>,
     /// Custom error handlers for 404 and navigation errors.
     error_handlers: ErrorHandlers,
     /// Navigation waiting on async guards.
@@ -189,6 +194,13 @@ impl GlobalRouter {
     #[must_use]
     pub const fn previous_stack(&self) -> Option<&MatchStack> {
         self.previous_stack.as_ref()
+    }
+
+    /// Snapshotted departing component view at `depth`, if any.
+    #[cfg(feature = "transition")]
+    #[must_use]
+    pub(crate) fn previous_exit_view(&self, depth: usize) -> Option<AnyView> {
+        self.previous_exit_views.get(&depth).cloned()
     }
 
     /// Re-resolve the match stack after routes change.
@@ -312,6 +324,7 @@ impl GlobalRouter {
         #[cfg(feature = "transition")]
         {
             self.previous_stack = None;
+            self.previous_exit_views.clear();
         }
         self.re_resolve();
         true
@@ -497,10 +510,15 @@ impl GlobalRouter {
         #[cfg(feature = "middleware")]
         Self::run_middleware_after(&self.match_stack, cx, &request);
 
-        for route_path in release_after {
-            let dropped = self.evict_components(&route_path);
+        for (route_id, route_path) in release_after {
+            let dropped = self.evict_route_components(route_id);
             if dropped > 0 {
-                debug_log!("Released {} component(s) of '{}'", dropped, route_path);
+                debug_log!(
+                    "Released {} component(s) of '{}' (id={})",
+                    dropped,
+                    route_path,
+                    route_id
+                );
             }
         }
         self.change_seq += 1;
@@ -532,6 +550,12 @@ impl GlobalRouter {
 
         #[cfg(feature = "transition")]
         {
+            self.previous_exit_views.clear();
+            for entry in self.match_stack.entries() {
+                if let Some(view) = self.page_view(entry) {
+                    self.previous_exit_views.insert(entry.depth, view.clone());
+                }
+            }
             self.previous_stack = Some(self.match_stack.clone());
         }
 
@@ -565,6 +589,8 @@ impl GlobalRouter {
             match_stack: self.match_stack.clone(),
             #[cfg(feature = "transition")]
             previous_stack: self.previous_stack.clone(),
+            #[cfg(feature = "transition")]
+            previous_exit_views: self.previous_exit_views.clone(),
         }
     }
 
@@ -574,6 +600,7 @@ impl GlobalRouter {
         #[cfg(feature = "transition")]
         {
             self.previous_stack = snapshot.previous_stack;
+            self.previous_exit_views = snapshot.previous_exit_views;
         }
     }
 
@@ -934,48 +961,78 @@ impl GlobalRouter {
     // Component cache
     // ========================================================================
 
-    /// Get a cached component view by key, marking it as recently used.
+    /// Get a cached component view by key, marking it as recently used in O(1).
     #[must_use]
     pub fn get_cached_component(&self, key: &str) -> Option<&AnyView> {
         let cached = self.component_cache.get(key)?;
-        cached.last_used.set(self.tick());
+        self.component_lru.borrow_mut().touch(cached.slot);
         Some(&cached.view)
     }
 
     /// Store a component view in the cache, evicting the least recently used
-    /// entry if the cache is full.
+    /// entry in O(1) if the cache is full.
     pub fn cache_component(&mut self, key: String, view: AnyView) {
-        if !self.component_cache.contains_key(&key) {
-            while self.component_cache.len() >= self.component_cache_capacity.max(1) {
-                let Some(oldest) = self
-                    .component_cache
-                    .iter()
-                    .min_by_key(|(_, cached)| cached.last_used.get())
-                    .map(|(key, _)| key.clone())
-                else {
-                    break;
-                };
-                trace_log!("Evicting cached component '{}'", oldest);
-                self.component_cache.remove(&oldest);
+        self.insert_cached_component(None, None, key, view);
+    }
+
+    /// Store a component view owned by a specific `Route` instance.
+    pub(crate) fn cache_route_component(
+        &mut self,
+        route_id: u64,
+        route_path: &str,
+        key: String,
+        view: AnyView,
+    ) {
+        self.insert_cached_component(Some(route_id), Some(route_path.to_string()), key, view);
+    }
+
+    fn insert_cached_component(
+        &mut self,
+        route_id: Option<u64>,
+        route_path: Option<String>,
+        key: String,
+        view: AnyView,
+    ) {
+        if let Some(existing) = self.component_cache.get_mut(&key) {
+            existing.view = view;
+            if route_id.is_some() {
+                existing.route_id = route_id;
             }
+            if route_path.is_some() {
+                existing.route_path = route_path;
+            }
+            self.component_lru.borrow_mut().touch(existing.slot);
+            return;
         }
-        let last_used = Cell::new(self.tick());
-        self.component_cache
-            .insert(key, CachedComponent { view, last_used });
+
+        let cap = self.component_cache_capacity.max(1);
+        while self.component_cache.len() >= cap {
+            let Some(oldest) = self.component_lru.borrow_mut().pop_lru() else {
+                break;
+            };
+            trace_log!("Evicting cached component '{}'", oldest);
+            self.component_cache.remove(&oldest);
+        }
+
+        let slot = self.component_lru.borrow_mut().push_mru(key.clone());
+        self.component_cache.insert(
+            key,
+            CachedComponent {
+                view,
+                slot,
+                route_id,
+                route_path,
+            },
+        );
     }
 
     /// Set how many component views are kept alive (default
     /// [`DEFAULT_COMPONENT_CACHE_CAPACITY`]). Shrinking evicts the least
-    /// recently used views right away.
+    /// recently used views right away in O(1) per entry.
     pub fn set_component_cache_capacity(&mut self, capacity: usize) {
         self.component_cache_capacity = capacity.max(1);
         while self.component_cache.len() > self.component_cache_capacity {
-            let Some(oldest) = self
-                .component_cache
-                .iter()
-                .min_by_key(|(_, cached)| cached.last_used.get())
-                .map(|(key, _)| key.clone())
-            else {
+            let Some(oldest) = self.component_lru.borrow_mut().pop_lru() else {
                 break;
             };
             self.component_cache.remove(&oldest);
@@ -988,54 +1045,67 @@ impl GlobalRouter {
         self.component_cache.len()
     }
 
+    /// Drop the cached component views belonging to the exact route instance `route_id`.
+    pub(crate) fn evict_route_components(&mut self, route_id: u64) -> usize {
+        let keys: Vec<(String, usize)> = self
+            .component_cache
+            .iter()
+            .filter(|(_, cached)| cached.route_id == Some(route_id))
+            .map(|(k, cached)| (k.clone(), cached.slot))
+            .collect();
+        let dropped = keys.len();
+        let mut lru = self.component_lru.borrow_mut();
+        for (key, slot) in keys {
+            self.component_cache.remove(&key);
+            lru.remove(slot);
+        }
+        dropped
+    }
+
     /// Drop the cached component views of the route registered at `route_path`
     /// (for example `"/users/:id"` or a child path like `"settings"`), so the
     /// next visit builds a fresh page. Returns how many views were dropped.
     pub fn evict_components(&mut self, route_path: &str) -> usize {
         let prefix = component_key_prefix(route_path);
-        let before = self.component_cache.len();
-        self.component_cache
-            .retain(|key, _| !key.starts_with(&prefix));
-        before - self.component_cache.len()
+        let keys: Vec<(String, usize)> = self
+            .component_cache
+            .iter()
+            .filter(|(key, cached)| {
+                cached.route_path.as_deref() == Some(route_path) || key.starts_with(&prefix)
+            })
+            .map(|(k, cached)| (k.clone(), cached.slot))
+            .collect();
+        let dropped = keys.len();
+        let mut lru = self.component_lru.borrow_mut();
+        for (key, slot) in keys {
+            self.component_cache.remove(&key);
+            lru.remove(slot);
+        }
+        dropped
     }
 
     /// Drop every cached component view.
     pub fn clear_component_cache(&mut self) {
         self.component_cache.clear();
+        self.component_lru.borrow_mut().clear();
     }
 
-    fn tick(&self) -> u64 {
-        let next = self.cache_clock.get() + 1;
-        self.cache_clock.set(next);
-        next
-    }
-
-    /// The cached page view rendered for a match-stack entry, if any.
+    /// The cached page view rendered for a match-stack entry, looked up by
+    /// exact `(route_id, component_type_id, params)`.
     fn page_view(&self, entry: &crate::resolve::MatchEntry) -> Option<&AnyView> {
-        let prefix = component_key_prefix(&entry.route.config.path);
-        let mut pairs: Vec<_> = entry
-            .params
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        pairs.sort();
-        let with_params = format!("?{}", pairs.join("&"));
-        self.component_cache.iter().find_map(|(key, cached)| {
-            let rest = key.strip_prefix(&prefix)?;
-            // `route:{path}:{TypeId}` or `route:{path}:{TypeId}?{params}`
-            rest.find('?').map_or(Some(&cached.view), |pos| {
-                (rest[pos..] == with_params).then_some(&cached.view)
-            })
-        })
+        let type_id = entry.route.component_type_id?;
+        let params = entry.route.component_uses_params.then_some(&entry.params);
+        let key = crate::route::component_cache_key(entry.route.id(), type_id, params);
+        self.component_cache.get(&key).map(|cached| &cached.view)
     }
 
-    /// Route paths of the levels being left that opted out of caching with
-    /// [`Route::keep_alive(false)`](crate::Route::keep_alive).
-    fn departing_non_keep_alive(&self, common: usize) -> Vec<String> {
+    /// Route IDs and paths of the levels being left that opted out of caching
+    /// with [`Route::keep_alive(false)`](crate::Route::keep_alive).
+    fn departing_non_keep_alive(&self, common: usize) -> Vec<(u64, String)> {
         self.match_stack.entries()[common..]
             .iter()
             .filter(|entry| !entry.route.is_keep_alive())
-            .map(|entry| entry.route.config.path.clone())
+            .map(|entry| (entry.route.id(), entry.route.config.path.clone()))
             .collect()
     }
 
@@ -1134,6 +1204,8 @@ impl Default for GlobalRouter {
             match_stack: MatchStack::new(),
             #[cfg(feature = "transition")]
             previous_stack: None,
+            #[cfg(feature = "transition")]
+            previous_exit_views: HashMap::new(),
             #[cfg(feature = "cache")]
             nested_cache: RouteCache::new(),
             named_routes: NamedRouteRegistry::new(),
@@ -1141,7 +1213,7 @@ impl Default for GlobalRouter {
             next_transition: None,
             component_cache: HashMap::new(),
             component_cache_capacity: DEFAULT_COMPONENT_CACHE_CAPACITY,
-            cache_clock: Cell::new(0),
+            component_lru: RefCell::new(ComponentLru::default()),
             error_handlers: ErrorHandlers::new(),
             pending: None,
             nav_seq: 0,
@@ -1216,13 +1288,128 @@ struct RouterSnapshot {
     match_stack: MatchStack,
     #[cfg(feature = "transition")]
     previous_stack: Option<MatchStack>,
+    #[cfg(feature = "transition")]
+    previous_exit_views: HashMap<usize, AnyView>,
 }
 
-/// A cached component view and when it was last rendered (for LRU eviction).
+/// A cached component view plus its O(1) LRU slot and route ownership metadata.
 #[derive(Clone)]
 struct CachedComponent {
     view: AnyView,
-    last_used: Cell<u64>,
+    slot: usize,
+    route_id: Option<u64>,
+    route_path: Option<String>,
+}
+
+/// Node in the arena-backed doubly-linked list tracking component cache recency.
+#[derive(Clone)]
+struct LruNode {
+    key: String,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// O(1) doubly-linked-list LRU order tracker (safe Rust, zero `unsafe`).
+#[derive(Clone, Default)]
+struct ComponentLru {
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl ComponentLru {
+    fn push_mru(&mut self, key: String) -> usize {
+        let node = LruNode {
+            key,
+            prev: None,
+            next: self.head,
+        };
+        let slot = if let Some(reused) = self.free.pop() {
+            self.nodes[reused] = Some(node);
+            reused
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(Some(node));
+            idx
+        };
+        if let Some(old_head) = self.head {
+            if let Some(head_node) = self.nodes[old_head].as_mut() {
+                head_node.prev = Some(slot);
+            }
+        } else {
+            self.tail = Some(slot);
+        }
+        self.head = Some(slot);
+        slot
+    }
+
+    fn touch(&mut self, slot: usize) {
+        if self.head == Some(slot) {
+            return;
+        }
+        let (prev, next) = match self.nodes.get(slot).and_then(Option::as_ref) {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(p_node) = self.nodes[p].as_mut() {
+                p_node.next = next;
+            }
+        }
+        if let Some(n) = next {
+            if let Some(n_node) = self.nodes[n].as_mut() {
+                n_node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(old_head) = self.head {
+            if let Some(h_node) = self.nodes[old_head].as_mut() {
+                h_node.prev = Some(slot);
+            }
+        }
+        if let Some(node) = self.nodes[slot].as_mut() {
+            node.prev = None;
+            node.next = self.head;
+        }
+        self.head = Some(slot);
+        if self.tail.is_none() {
+            self.tail = Some(slot);
+        }
+    }
+
+    fn remove(&mut self, slot: usize) -> Option<String> {
+        let node = self.nodes.get_mut(slot)?.take()?;
+        if let Some(p) = node.prev {
+            if let Some(p_node) = self.nodes[p].as_mut() {
+                p_node.next = node.next;
+            }
+        } else {
+            self.head = node.next;
+        }
+        if let Some(n) = node.next {
+            if let Some(n_node) = self.nodes[n].as_mut() {
+                n_node.prev = node.prev;
+            }
+        } else {
+            self.tail = node.prev;
+        }
+        self.free.push(slot);
+        Some(node.key)
+    }
+
+    fn pop_lru(&mut self) -> Option<String> {
+        let tail = self.tail?;
+        self.remove(tail)
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+    }
 }
 
 /// Log a warning when `route` (or one of its children) can never match
@@ -1688,7 +1875,7 @@ fn drive_pending_navigation(cx: &App) {
 #[allow(clippy::needless_pass_by_ref_mut)]
 mod tests {
     use super::*;
-    use gpui::{IntoElement, TestAppContext};
+    use gpui::{AppContext as _, IntoElement, ParentElement as _, TestAppContext};
 
     #[gpui::test]
     fn test_nav_push(cx: &mut TestAppContext) {
@@ -2102,5 +2289,226 @@ mod tests {
         assert_eq!(log[0], "before:/page");
         assert_eq!(log[1], "after:/page");
         drop(log);
+    }
+
+    // ========================================================================
+    // SID-1906: Component cache isolation, O(1) LRU, can_leave, exit non-resurrection
+    // ========================================================================
+
+    #[test]
+    fn test_component_cache_key_separates_routes_and_special_param_values() {
+        let mut p1 = RouteParams::new();
+        p1.insert("a".to_string(), "1&b=2".to_string());
+        let mut p2 = RouteParams::new();
+        p2.insert("a".to_string(), "1".to_string());
+        p2.insert("b".to_string(), "2".to_string());
+
+        let tid = std::any::TypeId::of::<()>();
+        let k1 = crate::route::component_cache_key(1, tid, Some(&p1));
+        let k2 = crate::route::component_cache_key(1, tid, Some(&p2));
+        assert_ne!(k1, k2, "length-prefixed param keys must not collide on &/=");
+
+        let k_route_a = crate::route::component_cache_key(1, tid, None);
+        let k_route_b = crate::route::component_cache_key(2, tid, None);
+        assert_ne!(k_route_a, k_route_b, "distinct routes sharing a path must not collide");
+    }
+
+    #[gpui::test]
+    fn test_nested_sibling_routes_same_path_isolated_and_no_cross_eviction(cx: &mut TestAppContext) {
+        use gpui::{Context, Render, Window};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SettingsPage {
+            owner: &'static str,
+        }
+        impl Render for SettingsPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div().child(self.owner)
+            }
+        }
+
+        struct Shell;
+        impl Render for Shell {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+                crate::router_view(window, cx)
+            }
+        }
+
+        let user_builds = Arc::new(AtomicUsize::new(0));
+        let org_builds = Arc::new(AtomicUsize::new(0));
+        let ub = user_builds.clone();
+        let ob = org_builds.clone();
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(
+                    Route::new("/users", |window, cx, _| {
+                        crate::render_router_outlet(window, cx, None)
+                    })
+                    .child(
+                        Route::component("settings", move || {
+                            ub.fetch_add(1, Ordering::SeqCst);
+                            SettingsPage { owner: "users" }
+                        })
+                        .keep_alive(false)
+                        .into(),
+                    ),
+                );
+                router.add_route(
+                    Route::new("/orgs", |window, cx, _| {
+                        crate::render_router_outlet(window, cx, None)
+                    })
+                    .child(
+                        Route::component("settings", move || {
+                            ob.fetch_add(1, Ordering::SeqCst);
+                            SettingsPage { owner: "orgs" }
+                        })
+                        .keep_alive(true)
+                        .into(),
+                    ),
+                );
+            });
+        });
+
+        let window = cx.add_window(|_, _| Shell);
+        cx.update(|cx| Navigator::push(cx, "/orgs/settings"));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(org_builds.load(Ordering::SeqCst), 1);
+
+        cx.update(|cx| Navigator::push(cx, "/users/settings"));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(user_builds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cx.read(|cx| cx.global::<GlobalRouter>().component_cache_len()),
+            2,
+            "sibling routes sharing path 'settings' must cache distinct entities"
+        );
+
+        // Leaving /users/settings (keep_alive=false) must NOT evict /orgs/settings (keep_alive=true).
+        cx.update(|cx| Navigator::push(cx, "/orgs/settings"));
+        assert_eq!(
+            cx.read(|cx| cx.global::<GlobalRouter>().component_cache_len()),
+            1,
+            "only /users/settings should be evicted"
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            org_builds.load(Ordering::SeqCst),
+            1,
+            "/orgs/settings entity must survive /users/settings eviction"
+        );
+    }
+
+    #[gpui::test]
+    fn test_component_lru_evicts_least_recently_used_in_o1(cx: &mut TestAppContext) {
+        use gpui::{Context, Render, Window};
+
+        struct Dummy;
+        impl Render for Dummy {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div()
+            }
+        }
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.set_component_cache_capacity(2);
+            });
+            let v1: AnyView = cx.new(|_| Dummy).into();
+            let v2: AnyView = cx.new(|_| Dummy).into();
+            let v3: AnyView = cx.new(|_| Dummy).into();
+
+            cx.update_global::<GlobalRouter, _>(|router, _| {
+                router.cache_component("a".to_string(), v1);
+                router.cache_component("b".to_string(), v2);
+                // Touch "a" so "b" becomes LRU
+                assert!(router.get_cached_component("a").is_some());
+                router.cache_component("c".to_string(), v3);
+                assert!(router.get_cached_component("a").is_some());
+                assert!(router.get_cached_component("c").is_some());
+                assert!(router.get_cached_component("b").is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    #[cfg(feature = "transition")]
+    fn test_keep_alive_false_not_resurrected_during_exit_transition(cx: &mut TestAppContext) {
+        use crate::Transition;
+        use gpui::{Context, Render, Window};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EphemeralPage;
+        impl Render for EphemeralPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div().child("ephemeral")
+            }
+        }
+
+        struct Shell {
+            outlet: gpui::Entity<crate::RouterOutlet>,
+        }
+        impl Render for Shell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div().child(self.outlet.clone())
+            }
+        }
+
+        let builds = Arc::new(AtomicUsize::new(0));
+        let b = builds.clone();
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(
+                    Route::component("/ephemeral", move || {
+                        b.fetch_add(1, Ordering::SeqCst);
+                        EphemeralPage
+                    })
+                    .keep_alive(false)
+                    .transition(Transition::fade(200)),
+                );
+                router.add_route(
+                    Route::view("/other", || gpui::div().child("other").into_any_element())
+                        .transition(Transition::fade(200)),
+                );
+            });
+            Navigator::push(cx, "/ephemeral");
+        });
+
+        let window = cx.add_window(|_, cx| Shell {
+            outlet: cx.new(|_| crate::RouterOutlet::new()),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert_eq!(cx.read(|cx| cx.global::<GlobalRouter>().component_cache_len()), 1);
+
+        // Navigate away: component evicted, transition renders exit element without resurrecting.
+        cx.update(|cx| Navigator::push(cx, "/other"));
+        assert_eq!(cx.read(|cx| cx.global::<GlobalRouter>().component_cache_len()), 0);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "exit transition must not re-create evicted keep_alive(false) component"
+        );
+        assert_eq!(
+            cx.read(|cx| cx.global::<GlobalRouter>().component_cache_len()),
+            0,
+            "exit transition must not re-insert evicted keep_alive(false) component into cache"
+        );
     }
 }

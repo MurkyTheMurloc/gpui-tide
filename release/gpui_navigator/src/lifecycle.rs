@@ -253,7 +253,19 @@ where
                 return action;
             }
         }
-        let Some(entity) = page.and_then(|view| view.clone().downcast::<T>().ok()) else {
+        let Some(view) = page else {
+            return NavigationAction::Continue;
+        };
+        let Ok(entity) = view.clone().downcast::<T>() else {
+            crate::error_log!(
+                "can_leave<{}> type mismatch: cached page view has a different entity type",
+                std::any::type_name::<T>()
+            );
+            debug_assert!(
+                false,
+                "can_leave<{}> registered on a route whose cached page view has a different type",
+                std::any::type_name::<T>()
+            );
             return NavigationAction::Continue;
         };
         (self.check)(entity.read(cx), cx)
