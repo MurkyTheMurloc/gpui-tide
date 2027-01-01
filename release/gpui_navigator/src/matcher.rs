@@ -285,17 +285,14 @@ pub(crate) fn shadows(earlier: &str, later: &str) -> bool {
     }
 }
 
-/// Match `pattern` against the start of `remaining`.
-///
-/// On success, captured parameters are inserted into `params` and the number of
-/// consumed segments is returned. A trailing wildcard consumes everything left.
-/// On failure `params` is left untouched.
-pub(crate) fn match_prefix(
-    pattern: &str,
+/// Match `pattern` against the start of `remaining`, returning the number of
+/// consumed segments and any captured `(name, value)` pairs without mutating
+/// or cloning a caller's [`RouteParams`] map on failure.
+pub(crate) fn match_prefix_captures<'a>(
+    pattern: &'a str,
     remaining: &[&str],
-    params: &mut RouteParams,
-) -> Option<usize> {
-    let mut captured: Vec<(&str, String)> = Vec::new();
+) -> Option<(usize, Vec<(&'a str, String)>)> {
+    let mut captured: Vec<(&'a str, String)> = Vec::new();
     let mut consumed = 0;
 
     for seg in pattern_segments(pattern) {
@@ -322,6 +319,20 @@ pub(crate) fn match_prefix(
         }
     }
 
+    Some((consumed, captured))
+}
+
+/// Match `pattern` against the start of `remaining`.
+///
+/// On success, captured parameters are inserted into `params` and the number of
+/// consumed segments is returned. A trailing wildcard consumes everything left.
+/// On failure `params` is left untouched.
+pub(crate) fn match_prefix(
+    pattern: &str,
+    remaining: &[&str],
+    params: &mut RouteParams,
+) -> Option<usize> {
+    let (consumed, captured) = match_prefix_captures(pattern, remaining)?;
     for (name, value) in captured {
         params.insert(name, value);
     }

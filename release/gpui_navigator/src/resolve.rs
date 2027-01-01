@@ -47,7 +47,8 @@ use crate::matcher;
 use crate::nested::trim_slashes;
 use crate::route::Route;
 use crate::{debug_log, trace_log, warn_log, RouteParams};
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 // ============================================================================
@@ -102,13 +103,49 @@ use std::sync::Arc;
 // ```
 
 thread_local! {
-    /// Depth of the parent outlet that last called `route.build()`.
-    /// `None` means no parent → next outlet is root (depth 0).
-    /// `Some(d)` means parent is at depth `d` → next outlet is at `d + 1`.
+    /// Depth of the parent outlet that last called `route.build()`, scoped by
+    /// `Option<gpui::WindowId>` so interleaved renders across multiple windows
+    /// never overwrite each other's outlet depth.
     ///
-    /// Used ONLY for initial depth discovery when an outlet first renders.
-    /// After that, outlets store their depth in their own field.
-    static PARENT_DEPTH: Cell<Option<usize>> = const { Cell::new(None) };
+    /// `None` key is used by legacy windowless helpers (`enter_outlet`, etc.).
+    static PARENT_DEPTH: RefCell<HashMap<Option<gpui::WindowId>, Option<usize>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn enter_outlet_keyed(key: Option<gpui::WindowId>) -> usize {
+    PARENT_DEPTH.with(|map| {
+        let mut map = map.borrow_mut();
+        let parent = map.get(&key).copied().flatten();
+        let my_depth = parent.map_or(0, |d| d + 1);
+        map.insert(key, Some(my_depth));
+        my_depth
+    })
+}
+
+fn set_parent_depth_keyed(key: Option<gpui::WindowId>, depth: usize) {
+    PARENT_DEPTH.with(|map| {
+        map.borrow_mut().insert(key, Some(depth));
+    });
+}
+
+fn reset_outlet_depth_keyed(key: Option<gpui::WindowId>) {
+    PARENT_DEPTH.with(|map| {
+        map.borrow_mut().insert(key, None);
+    });
+}
+
+fn current_outlet_depth_keyed(key: Option<gpui::WindowId>) -> usize {
+    PARENT_DEPTH.with(|map| {
+        map.borrow()
+            .get(&key)
+            .copied()
+            .flatten()
+            .map_or(0, |d| d + 1)
+    })
+}
+
+fn current_parent_depth_keyed(key: Option<gpui::WindowId>) -> Option<usize> {
+    PARENT_DEPTH.with(|map| map.borrow().get(&key).copied().flatten())
 }
 
 /// Discover the depth for a NEW outlet rendering for the first time.
@@ -124,14 +161,12 @@ thread_local! {
 /// This should only be called ONCE per outlet (on first render).
 /// After that, use `set_parent_depth()` with the saved depth.
 pub fn enter_outlet() -> usize {
-    let parent = PARENT_DEPTH.with(Cell::get);
+    enter_outlet_keyed(None)
+}
 
-    let my_depth = parent.map_or(0, |d| d + 1);
-
-    // Set for children rendered inside our builder
-    PARENT_DEPTH.with(|p| p.set(Some(my_depth)));
-
-    my_depth
+/// Window-scoped variant of [`enter_outlet`] that isolates depth tracking per window.
+pub fn enter_outlet_in(window_id: gpui::WindowId) -> usize {
+    enter_outlet_keyed(Some(window_id))
 }
 
 /// Set `PARENT_DEPTH` to `depth` so child outlets see the correct parent.
@@ -140,7 +175,12 @@ pub fn enter_outlet() -> usize {
 /// This ensures that child outlets created via `enter_outlet()` or
 /// rendered as deferred Entity components get `depth + 1`.
 pub fn set_parent_depth(depth: usize) {
-    PARENT_DEPTH.with(|p| p.set(Some(depth)));
+    set_parent_depth_keyed(None, depth);
+}
+
+/// Window-scoped variant of [`set_parent_depth`].
+pub fn set_parent_depth_in(window_id: gpui::WindowId, depth: usize) {
+    set_parent_depth_keyed(Some(window_id), depth);
 }
 
 /// Reset outlet tracking state to "no parent".
@@ -148,18 +188,42 @@ pub fn set_parent_depth(depth: usize) {
 /// Called by `router_view()` at the start of a render cycle,
 /// or between render passes to ensure clean state.
 pub fn reset_outlet_depth() {
-    PARENT_DEPTH.with(|p| p.set(None));
+    reset_outlet_depth_keyed(None);
+}
+
+/// Window-scoped variant of [`reset_outlet_depth`].
+pub fn reset_outlet_depth_in(window_id: gpui::WindowId) {
+    reset_outlet_depth_keyed(Some(window_id));
+}
+
+/// Remove stored outlet depth state for a closed window.
+pub(crate) fn clear_window_outlet_depth(window_id: gpui::WindowId) {
+    PARENT_DEPTH.with(|map| {
+        map.borrow_mut().remove(&Some(window_id));
+    });
 }
 
 /// Get current outlet depth without modifying state. Used by named outlets.
 #[must_use]
 pub fn current_outlet_depth() -> usize {
-    PARENT_DEPTH.with(|p| p.get().map_or(0, |d| d + 1))
+    current_outlet_depth_keyed(None)
+}
+
+/// Window-scoped variant of [`current_outlet_depth`].
+#[must_use]
+pub fn current_outlet_depth_in(window_id: gpui::WindowId) -> usize {
+    current_outlet_depth_keyed(Some(window_id))
 }
 
 /// Get the raw parent depth value (for debugging/testing).
 pub fn current_parent_depth() -> Option<usize> {
-    PARENT_DEPTH.with(Cell::get)
+    current_parent_depth_keyed(None)
+}
+
+/// Window-scoped variant of [`current_parent_depth`].
+#[must_use]
+pub fn current_parent_depth_in(window_id: gpui::WindowId) -> Option<usize> {
+    current_parent_depth_keyed(Some(window_id))
 }
 
 // ============================================================================
@@ -177,23 +241,41 @@ pub struct MatchEntry {
     pub params: RouteParams,
     /// Depth in the hierarchy (0 = root/top-level route)
     pub depth: usize,
+    /// Cumulative number of path segments consumed from the root through this entry.
+    ///
+    /// Cached during resolution so named outlets can slice remaining segments in O(1)
+    /// without re-matching ancestor patterns.
+    pub consumed_segments: usize,
 }
 
 /// The full resolved route chain for the current path.
 ///
 /// Built once per navigation, consumed by outlets during rendering.
-/// Each outlet reads its entry by depth index.
-#[derive(Debug, Clone, Default)]
+/// Backed by an `Arc<[MatchEntry]>` so cloning (for example into `previous_stack`
+/// or rollback snapshots) is an O(1) reference-count increment.
+#[derive(Debug, Clone)]
 pub struct MatchStack {
-    entries: Vec<MatchEntry>,
+    entries: Arc<[MatchEntry]>,
+}
+
+impl Default for MatchStack {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MatchStack {
     /// Create an empty match stack.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: Arc::from([]),
+        }
+    }
+
+    fn from_entries(entries: Vec<MatchEntry>) -> Self {
+        Self {
+            entries: Arc::from(entries),
         }
     }
 
@@ -217,24 +299,20 @@ impl MatchStack {
 
     /// Return the total number of matched levels in the stack.
     #[must_use]
-    pub const fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Return `true` if no routes matched the path.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Return the maximum depth (0-indexed), or `None` if the stack is empty.
     #[must_use]
-    pub const fn max_depth(&self) -> Option<usize> {
-        if self.entries.is_empty() {
-            None
-        } else {
-            Some(self.entries.len() - 1)
-        }
+    pub fn max_depth(&self) -> Option<usize> {
+        self.entries.len().checked_sub(1)
     }
 
     /// Return all entries as a slice (ordered root → leaf).
@@ -251,7 +329,7 @@ impl MatchStack {
 
     /// Return `true` if the stack contains an entry at the given `depth`.
     #[must_use]
-    pub const fn has_depth(&self, depth: usize) -> bool {
+    pub fn has_depth(&self, depth: usize) -> bool {
         depth < self.entries.len()
     }
 
@@ -264,7 +342,7 @@ impl MatchStack {
         }
 
         let mut lines = vec!["MatchStack:".to_string()];
-        for entry in &self.entries {
+        for entry in self.entries.iter() {
             let indent = "  ".repeat(entry.depth);
             let params_str = if entry.params.is_empty() {
                 String::new()
@@ -323,8 +401,9 @@ pub fn resolve_match_stack(routes: &[Arc<Route>], path: &str) -> MatchStack {
         return MatchStack::new();
     };
 
-    let mut stack = MatchStack::new();
-    resolve_recursive(routes, &segments, 0, &RouteParams::new(), &mut stack);
+    let mut entries = Vec::new();
+    resolve_recursive(routes, &segments, 0, 0, &RouteParams::new(), &mut entries);
+    let stack = MatchStack::from_entries(entries);
 
     if stack.is_empty() {
         warn_log!("No route matched path '{}'", path);
@@ -334,7 +413,7 @@ pub fn resolve_match_stack(routes: &[Arc<Route>], path: &str) -> MatchStack {
             path,
             stack.len(),
             stack
-                .entries
+                .entries()
                 .iter()
                 .map(|e| format!("\"{}\"", e.route.config.path))
                 .collect::<Vec<_>>()
@@ -353,9 +432,10 @@ pub fn resolve_match_stack(routes: &[Arc<Route>], path: &str) -> MatchStack {
 fn resolve_recursive(
     routes: &[Arc<Route>],
     remaining: &[&str],
+    consumed_so_far: usize,
     depth: usize,
     inherited_params: &RouteParams,
-    stack: &mut MatchStack,
+    entries: &mut Vec<MatchEntry>,
 ) -> bool {
     // Safety: prevent infinite recursion
     if depth >= MAX_DEPTH {
@@ -384,51 +464,66 @@ fn resolve_recursive(
             // Empty-path route without children = index route (matches only when no segments left)
             if remaining.is_empty() {
                 // No segments left → this is an index/layout match
-                stack.entries.push(MatchEntry {
+                entries.push(MatchEntry {
                     route: Arc::clone(route),
                     params: inherited_params.clone(),
                     depth,
+                    consumed_segments: consumed_so_far,
                 });
 
                 // If layout with children, try to resolve index child
                 if !route.children.is_empty() {
-                    try_index_route(&route.children, depth + 1, inherited_params, stack);
+                    try_index_route(
+                        &route.children,
+                        consumed_so_far,
+                        depth + 1,
+                        inherited_params,
+                        entries,
+                    );
                 }
                 return true;
             }
 
             // Segments remain and route has children → layout route wrapping children
             if !route.children.is_empty() {
-                stack.entries.push(MatchEntry {
+                entries.push(MatchEntry {
                     route: Arc::clone(route),
                     params: inherited_params.clone(),
                     depth,
+                    consumed_segments: consumed_so_far,
                 });
 
                 if resolve_recursive(
                     &route.children,
                     remaining,
+                    consumed_so_far,
                     depth + 1,
                     inherited_params,
-                    stack,
+                    entries,
                 ) {
                     return true;
                 }
 
                 // Children didn't match → backtrack
-                stack.entries.pop();
+                entries.pop();
             }
 
             continue;
         }
 
-        // Case 2: Route has path segments → try to match against remaining path
-        let mut params = inherited_params.clone();
-        let Some(consumed) = matcher::match_prefix(route_path, remaining, &mut params) else {
+        // Case 2: Route has path segments → match before cloning inherited params
+        let Some((consumed, captured)) = matcher::match_prefix_captures(route_path, remaining)
+        else {
             continue;
         };
 
+        let mut params = inherited_params.clone();
+        for (name, value) in captured {
+            params.insert(name, value);
+        }
+
         // Segments matched! Push entry.
+        let total_consumed = consumed_so_far + consumed;
         let after = &remaining[consumed..];
 
         trace_log!(
@@ -438,24 +533,32 @@ fn resolve_recursive(
             params.all()
         );
 
-        stack.entries.push(MatchEntry {
+        entries.push(MatchEntry {
             route: Arc::clone(route),
             params: params.clone(),
             depth,
+            consumed_segments: total_consumed,
         });
 
         if after.is_empty() {
             // All segments consumed
             if !route.children.is_empty() {
                 // Has children → try to resolve index child
-                try_index_route(&route.children, depth + 1, &params, stack);
+                try_index_route(&route.children, total_consumed, depth + 1, &params, entries);
             }
             return true;
         }
 
         // More segments remain → recurse into children
         if !route.children.is_empty()
-            && resolve_recursive(&route.children, after, depth + 1, &params, stack)
+            && resolve_recursive(
+                &route.children,
+                after,
+                total_consumed,
+                depth + 1,
+                &params,
+                entries,
+            )
         {
             return true;
         }
@@ -466,7 +569,7 @@ fn resolve_recursive(
             route_path,
             depth
         );
-        stack.entries.pop();
+        entries.pop();
     }
 
     false
@@ -478,25 +581,35 @@ fn resolve_recursive(
 /// This ensures navigating to `/dashboard` renders the default child.
 fn try_index_route(
     children: &[Arc<Route>],
+    consumed_so_far: usize,
     depth: usize,
     params: &RouteParams,
-    stack: &mut MatchStack,
+    entries: &mut Vec<MatchEntry>,
 ) {
+    if depth >= MAX_DEPTH {
+        warn_log!(
+            "Maximum route nesting depth ({}) exceeded while resolving index route.",
+            MAX_DEPTH
+        );
+        return;
+    }
+
     // Priority 1: Empty path child
     for child in children {
         let child_path = trim_slashes(&child.config.path);
 
         if child_path.is_empty() {
             trace_log!("Index route (empty path) resolved at depth {}", depth);
-            stack.entries.push(MatchEntry {
+            entries.push(MatchEntry {
                 route: Arc::clone(child),
                 params: params.clone(),
                 depth,
+                consumed_segments: consumed_so_far,
             });
 
             // Recursively check if index route also has children with index
             if !child.children.is_empty() {
-                try_index_route(&child.children, depth + 1, params, stack);
+                try_index_route(&child.children, consumed_so_far, depth + 1, params, entries);
             }
             return;
         }
@@ -508,10 +621,11 @@ fn try_index_route(
 
         if child_path == "index" {
             trace_log!("Index route ('index') resolved at depth {}", depth);
-            stack.entries.push(MatchEntry {
+            entries.push(MatchEntry {
                 route: Arc::clone(child),
                 params: params.clone(),
                 depth,
+                consumed_segments: consumed_so_far,
             });
             return;
         }
@@ -553,12 +667,9 @@ pub fn resolve_named_outlet(
         return None;
     }
 
-    // For named outlets, resolve against remaining path segments
+    // For named outlets, slice remaining path segments in O(1) using the cached count
     let all_segments = matcher::segments(current_path)?;
-
-    // Calculate how many segments the parent chain consumed
-    let consumed = count_consumed_segments(match_stack, parent_depth, &all_segments);
-    let remaining = &all_segments[consumed.min(all_segments.len())..];
+    let remaining = &all_segments[parent_entry.consumed_segments.min(all_segments.len())..];
 
     let params = &parent_entry.params;
 
@@ -568,8 +679,11 @@ pub fn resolve_named_outlet(
         if child_path.is_empty() {
             continue;
         }
-        let mut child_params = params.clone();
-        if matcher::match_prefix(child_path, remaining, &mut child_params).is_some() {
+        if let Some((_, captured)) = matcher::match_prefix_captures(child_path, remaining) {
+            let mut child_params = params.clone();
+            for (name, value) in captured {
+                child_params.insert(name, value);
+            }
             return Some((Arc::clone(child), child_params));
         }
     }
@@ -578,21 +692,6 @@ pub fn resolve_named_outlet(
         .iter()
         .find(|child| trim_slashes(&child.config.path).is_empty())
         .map(|child| (Arc::clone(child), params.clone()))
-}
-
-/// Count how many path segments the match stack consumed up to a given depth.
-fn count_consumed_segments(stack: &MatchStack, up_to_depth: usize, segments: &[&str]) -> usize {
-    let mut count = 0;
-    for entry in stack.entries().iter().take(up_to_depth + 1) {
-        let path = trim_slashes(&entry.route.config.path);
-        if path.is_empty() {
-            continue;
-        }
-        let mut scratch = RouteParams::new();
-        count += matcher::match_prefix(path, &segments[count.min(segments.len())..], &mut scratch)
-            .unwrap_or(0);
-    }
-    count
 }
 
 // Tests moved to tests/unit/resolve.rs to avoid compiler stack overflow
