@@ -61,9 +61,10 @@ pub struct RouterOutlet {
     /// `enter_outlet()`, then reused on subsequent renders via `set_parent_depth()`.
     /// This avoids the thread-local `PARENT_DEPTH` growing stale between GPUI frames.
     depth: Option<usize>,
-    /// Tracks the last rendered path for transition animations
+    /// Tracks the last rendered route ID & params at `self.depth` so child
+    /// navigations do not re-animate unchanged parent outlets.
     #[cfg(feature = "transition")]
-    last_path: String,
+    last_match: Option<(u64, crate::RouteParams)>,
     /// Animation counter for unique animation IDs
     #[cfg(feature = "transition")]
     animation_counter: u32,
@@ -73,6 +74,10 @@ pub struct RouterOutlet {
     /// When the current animation started
     #[cfg(feature = "transition")]
     transition_start: Option<std::time::Instant>,
+    /// Cached enter/exit animation element IDs, updated once per transition
+    /// start to avoid per-frame `format!` allocations.
+    #[cfg(feature = "transition")]
+    animation_ids: Option<(SharedString, SharedString)>,
 }
 
 impl Clone for RouterOutlet {
@@ -81,13 +86,15 @@ impl Clone for RouterOutlet {
             name: self.name.clone(),
             depth: self.depth,
             #[cfg(feature = "transition")]
-            last_path: self.last_path.clone(),
+            last_match: self.last_match.clone(),
             #[cfg(feature = "transition")]
             animation_counter: self.animation_counter,
             #[cfg(feature = "transition")]
             active_transition: self.active_transition.clone(),
             #[cfg(feature = "transition")]
             transition_start: self.transition_start,
+            #[cfg(feature = "transition")]
+            animation_ids: self.animation_ids.clone(),
         }
     }
 }
@@ -100,13 +107,15 @@ impl RouterOutlet {
             name: None,
             depth: None,
             #[cfg(feature = "transition")]
-            last_path: String::new(),
+            last_match: None,
             #[cfg(feature = "transition")]
             animation_counter: 0,
             #[cfg(feature = "transition")]
             active_transition: None,
             #[cfg(feature = "transition")]
             transition_start: None,
+            #[cfg(feature = "transition")]
+            animation_ids: None,
         }
     }
 
@@ -116,13 +125,15 @@ impl RouterOutlet {
             name: Some(name.into()),
             depth: None,
             #[cfg(feature = "transition")]
-            last_path: String::new(),
+            last_match: None,
             #[cfg(feature = "transition")]
             animation_counter: 0,
             #[cfg(feature = "transition")]
             active_transition: None,
             #[cfg(feature = "transition")]
             transition_start: None,
+            #[cfg(feature = "transition")]
+            animation_ids: None,
         }
     }
 }
@@ -173,65 +184,87 @@ impl RouterOutlet {
 
     /// Apply transition animation, managing animation state across frames.
     ///
-    /// Returns the element wrapped in a transition animation if a path change
-    /// occurred or an animation is still in progress, otherwise returns the
-    /// element with `last_path` updated.
+    /// Transitions trigger only when the route or params matched at `my_depth`
+    /// change (not when a child outlet navigates). `Transition::None`, zero
+    /// duration (`duration_ms == 0`), and `cx.reduce_motion()` clear any active
+    /// transition immediately and skip building the exit element.
     #[cfg(feature = "transition")]
     fn apply_transition(
         &mut self,
         element: AnyElement,
         transition: &Transition,
-        current_path: String,
+        current_match: (u64, crate::RouteParams),
         my_depth: usize,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let path_changed = current_path != self.last_path && !self.last_path.is_empty();
+        let matched_changed = self
+            .last_match
+            .as_ref()
+            .is_some_and(|prev| *prev != current_match);
+        let animated = !transition.is_none()
+            && !transition.duration().is_zero()
+            && !cx.reduce_motion();
 
-        if path_changed {
-            self.animation_counter = self.animation_counter.wrapping_add(1);
-            self.last_path = current_path;
+        if matched_changed {
+            self.last_match = Some(current_match);
 
-            if !transition.is_none() {
-                debug_log!(
-                    "RouterOutlet depth {}: starting {:?} (counter={})",
-                    my_depth,
-                    transition,
-                    self.animation_counter
-                );
-                self.active_transition = Some(transition.clone());
-                self.transition_start = Some(std::time::Instant::now());
+            if !animated {
+                self.clear_active_transition();
+                return element;
             }
+
+            self.animation_counter = self.animation_counter.wrapping_add(1);
+            let outlet_tag = self.name.as_deref().unwrap_or("default");
+            let enter_id =
+                SharedString::from(format!("outlet_enter_{outlet_tag}_{}", self.animation_counter));
+            let exit_id =
+                SharedString::from(format!("outlet_exit_{outlet_tag}_{}", self.animation_counter));
+            debug_log!(
+                "RouterOutlet depth {}: starting {:?} (counter={})",
+                my_depth,
+                transition,
+                self.animation_counter
+            );
+            self.active_transition = Some(transition.clone());
+            self.transition_start = Some(std::time::Instant::now());
+            self.animation_ids = Some((enter_id.clone(), exit_id.clone()));
 
             let exit_element = build_exit_element(my_depth, window, cx);
-            return render_with_transition(
-                element,
-                exit_element,
-                transition,
-                self.name.as_ref(),
-                self.animation_counter,
-            );
+            return render_with_transition(element, exit_element, transition, enter_id, exit_id);
         }
 
-        // Animation still in progress — keep returning the wrapper
+        // Animation still in progress — keep returning the wrapper unless reduced motion is on
         if let (Some(active), Some(start)) = (&self.active_transition, self.transition_start) {
-            if start.elapsed() < active.duration() {
+            if !cx.reduce_motion() && !active.duration().is_zero() && start.elapsed() < active.duration() {
+                let (enter_id, exit_id) = self.animation_ids.clone().unwrap_or_else(|| {
+                    let outlet_tag = self.name.as_deref().unwrap_or("default");
+                    (
+                        SharedString::from(format!(
+                            "outlet_enter_{outlet_tag}_{}",
+                            self.animation_counter
+                        )),
+                        SharedString::from(format!(
+                            "outlet_exit_{outlet_tag}_{}",
+                            self.animation_counter
+                        )),
+                    )
+                });
                 let exit_element = build_exit_element(my_depth, window, cx);
-                return render_with_transition(
-                    element,
-                    exit_element,
-                    active,
-                    self.name.as_ref(),
-                    self.animation_counter,
-                );
+                return render_with_transition(element, exit_element, active, enter_id, exit_id);
             }
-            // Animation finished — clear state
-            self.active_transition = None;
-            self.transition_start = None;
+            self.clear_active_transition();
         }
 
-        self.last_path = current_path;
+        self.last_match = Some(current_match);
         element
+    }
+
+    #[cfg(feature = "transition")]
+    fn clear_active_transition(&mut self) {
+        self.active_transition = None;
+        self.transition_start = None;
+        self.animation_ids = None;
     }
 }
 
@@ -296,7 +329,6 @@ impl Render for RouterOutlet {
                 return div().into_any_element();
             };
 
-            let current_path = router.current_path().to_string();
             let stack = router.match_stack();
 
             let Some(entry) = stack.at_depth(my_depth) else {
@@ -333,13 +365,12 @@ impl Render for RouterOutlet {
             (
                 std::sync::Arc::clone(&entry.route),
                 entry.params.clone(),
-                current_path,
                 transition,
             )
         }; // router borrow ends here
 
         #[allow(clippy::used_underscore_binding)]
-        let (route, params, current_path, _transition) = resolved;
+        let (route, params, _transition) = resolved;
 
         // Build the route component. PARENT_DEPTH is already set to Some(my_depth),
         // so any RouterOutlet rendered inside this builder (even deferred by GPUI)
@@ -353,7 +384,15 @@ impl Render for RouterOutlet {
         // Apply transition animation if applicable
         #[cfg(feature = "transition")]
         if let Some(transition) = _transition {
-            return self.apply_transition(element, &transition, current_path, my_depth, window, cx);
+            let current_match = (route.id(), params);
+            return self.apply_transition(
+                element,
+                &transition,
+                current_match,
+                my_depth,
+                window,
+                cx,
+            );
         }
 
         element
@@ -397,8 +436,8 @@ fn render_with_transition(
     enter_content: AnyElement,
     exit_content: Option<AnyElement>,
     transition: &Transition,
-    outlet_name: Option<&String>,
-    counter: u32,
+    enter_id: SharedString,
+    exit_id: SharedString,
 ) -> AnyElement {
     let Some((enter_style, exit_style)) = transition.styles() else {
         return enter_content;
@@ -408,8 +447,6 @@ fn render_with_transition(
     if let Some(easing) = transition.easing() {
         animation = animation.with_easing(easing);
     }
-    let enter_id = SharedString::from(format!("outlet_enter_{outlet_name:?}_{counter}"));
-    let exit_id = SharedString::from(format!("outlet_exit_{outlet_name:?}_{counter}"));
     let layer = || div().absolute().top_0().left_0().w_full().h_full();
 
     let mut container = div().relative().w_full().h_full().overflow_hidden();
@@ -1034,5 +1071,177 @@ mod tests {
 
         let named = RouterOutlet::named("main");
         assert_eq!(named.name, Some("main".to_string()));
+    }
+
+    #[gpui::test]
+    #[cfg(feature = "transition")]
+    fn test_transition_none_and_zero_duration_clear_state_and_skip_exit_build(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{init_router, Navigator, Route, Transition};
+        use gpui::{AppContext as _, Context, IntoElement, ParentElement as _, Render, Window};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct Shell {
+            outlet: gpui::Entity<RouterOutlet>,
+        }
+        impl Render for Shell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div().child(self.outlet.clone())
+            }
+        }
+
+        let a_builds = Arc::new(AtomicUsize::new(0));
+        let b_builds = Arc::new(AtomicUsize::new(0));
+        let a_cnt = a_builds.clone();
+        let b_cnt = b_builds.clone();
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(
+                    Route::new("/a", move |_, _, _| {
+                        a_cnt.fetch_add(1, Ordering::SeqCst);
+                        gpui::div().child("a").into_any_element()
+                    })
+                    .transition(Transition::fade(300)),
+                );
+                router.add_route(
+                    Route::new("/b", move |_, _, _| {
+                        b_cnt.fetch_add(1, Ordering::SeqCst);
+                        gpui::div().child("b").into_any_element()
+                    })
+                    .transition(Transition::fade(300)),
+                );
+                router.add_route(
+                    Route::view("/none", || gpui::div().child("none").into_any_element())
+                        .transition(Transition::None),
+                );
+                router.add_route(
+                    Route::view("/zero", || gpui::div().child("zero").into_any_element())
+                        .transition(Transition::fade(0)),
+                );
+            });
+            Navigator::push(cx, "/a");
+        });
+
+        let outlet = cx.new(|_| RouterOutlet::new());
+        let outlet_handle = outlet.clone();
+        let window = cx.add_window(move |_, _| Shell {
+            outlet: outlet_handle,
+        });
+
+        // Initial render at /a
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(a_builds.load(Ordering::SeqCst), 1);
+
+        // /a -> /b starts an active fade transition (builds /a once as exit)
+        cx.update(|cx| Navigator::push(cx, "/b"));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(outlet.read_with(cx, |o, _| o.active_transition.is_some()));
+        let b_before_none = b_builds.load(Ordering::SeqCst);
+
+        // Mid-animation navigate to /none (Transition::None): must clear active_transition
+        // AND skip build_exit_element (b_builds must NOT increment!).
+        cx.update(|cx| Navigator::push(cx, "/none"));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(
+            outlet.read_with(cx, |o, _| o.active_transition.is_none() && o.transition_start.is_none()),
+            "Transition::None must clear in-flight active_transition"
+        );
+        assert_eq!(
+            b_builds.load(Ordering::SeqCst),
+            b_before_none,
+            "Transition::None must skip build_exit_element"
+        );
+
+        // Navigate to /zero (duration_ms == 0): must not panic with NaN and must clear state.
+        cx.update(|cx| Navigator::push(cx, "/zero"));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(outlet.read_with(cx, |o, _| o.active_transition.is_none()));
+    }
+
+    #[gpui::test]
+    #[cfg(feature = "transition")]
+    fn test_child_navigation_does_not_reanimate_parent_outlet(cx: &mut gpui::TestAppContext) {
+        use crate::{init_router, Navigator, Route, Transition};
+        use gpui::{AppContext as _, Context, IntoElement, ParentElement as _, Render, Window};
+
+        struct Shell {
+            parent_outlet: gpui::Entity<RouterOutlet>,
+        }
+        impl Render for Shell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                gpui::div().child(self.parent_outlet.clone())
+            }
+        }
+
+        let child_outlet = cx.new(|_| RouterOutlet::new());
+        let child_for_route = child_outlet.clone();
+
+        cx.update(|cx| {
+            init_router(cx, |router| {
+                router.add_route(
+                    Route::new("/dashboard", move |_, _, _| {
+                        gpui::div().child(child_for_route.clone()).into_any_element()
+                    })
+                    .transition(Transition::fade(300))
+                    .child(
+                        Route::view("a", || gpui::div().child("a").into_any_element())
+                            .transition(Transition::fade(300))
+                            .into(),
+                    )
+                    .child(
+                        Route::view("b", || gpui::div().child("b").into_any_element())
+                            .transition(Transition::fade(300))
+                            .into(),
+                    ),
+                );
+            });
+            Navigator::push(cx, "/dashboard/a");
+        });
+
+        let parent_outlet = cx.new(|_| RouterOutlet::new());
+        let parent_handle = parent_outlet.clone();
+        let window = cx.add_window(move |_, _| Shell {
+            parent_outlet: parent_handle,
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(parent_outlet.read_with(cx, |o, _| o.active_transition.is_none()));
+        assert!(child_outlet.read_with(cx, |o, _| o.active_transition.is_none()));
+
+        // Switch child route /dashboard/a -> /dashboard/b:
+        // Child outlet animates; parent outlet stays untouched (no re-animation!).
+        cx.update(|cx| Navigator::push(cx, "/dashboard/b"));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(
+            parent_outlet.read_with(cx, |o, _| o.active_transition.is_none()),
+            "parent outlet must NOT re-animate when only a child route changes"
+        );
+        assert!(
+            child_outlet.read_with(cx, |o, _| o.active_transition.is_some()),
+            "child outlet should animate when switching sibling child routes"
+        );
     }
 }
