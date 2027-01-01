@@ -2141,6 +2141,7 @@ impl Window {
                                     draw_start,
                                 );
                                 crate::frame_stats::mark_drawn();
+                                crate::fast::stats::record_layout_frame_stats(window);
                                 window.advance_scene_animations(cx);
                                 window.present();
                                 window.arm_idle_gpu_release(cx);

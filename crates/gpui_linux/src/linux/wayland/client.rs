@@ -244,6 +244,7 @@ pub struct Globals {
     pub activation: Option<xdg_activation_v1::XdgActivationV1>,
     pub compositor: wl_compositor::WlCompositor,
     pub fast_subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
+    pub fast_presentation: crate::fast::presentation::PresentationState,
     pub cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pub data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     pub primary_selection_manager:
@@ -311,6 +312,7 @@ impl Globals {
                 .context("Wayland compositor does not provide xdg_wm_base")?,
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             fast_subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
+            fast_presentation: crate::fast::presentation::bind(&globals, &qh),
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
@@ -672,8 +674,17 @@ impl WaylandClientStatePtr {
         let state = client.borrow();
         let surface_id = surface_id.clone();
         let this = self.clone();
+        let fast_window_refresh = state
+            .windows
+            .get(&surface_id)
+            .and_then(|w| w.fast_refresh_interval());
+        let fast_retry = crate::fast::wayland_fixes::frame_retry_interval(
+            fast_window_refresh,
+            &state.outputs,
+            FRAME_RETRY_INTERVAL,
+        );
         if let Err(err) = state.loop_handle.insert_source(
-            Timer::from_duration(FRAME_RETRY_INTERVAL),
+            Timer::from_duration(fast_retry),
             move |deadline, _, _| {
                 let Some(client) = this.0.upgrade() else {
                     return TimeoutAction::Drop;
@@ -1068,7 +1079,8 @@ impl WaylandConnection {
             Ok(())
         })?;
 
-        let compositor_gpu = detect_compositor_gpu();
+        let compositor_gpu =
+            crate::fast::wayland_fixes::detect_compositor_gpu(&conn, &globals);
         let gpu_context = Rc::new(RefCell::new(None));
 
         let (frame_ping, frame_ping_source) =
@@ -1608,6 +1620,7 @@ impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for Dm
     }
 }
 
+#[allow(dead_code)]
 fn detect_compositor_gpu() -> Option<CompositorGpuHint> {
     let connection = Connection::connect_to_env().ok()?;
     let (globals, mut event_queue) = registry_queue_init::<DmabufProbeState>(&connection).ok()?;

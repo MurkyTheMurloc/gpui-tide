@@ -12,9 +12,43 @@
 use std::num::NonZeroU64;
 
 use crate::fast::frame::FrameTarget;
-use crate::wgpu_renderer::GlobalParams;
+use crate::wgpu_renderer::{GammaParams, GlobalParams};
 
 const GLOBALS: u64 = size_of::<GlobalParams>() as u64;
+const GAMMA_BYTES: usize = size_of::<GammaParams>();
+
+/// Caches the last uploaded [`GammaParams`] per globals buffer so unchanged
+/// frames skip `Queue::write_buffer`.
+#[derive(Default)]
+pub(crate) struct GammaCache {
+    buffer: Option<wgpu::Buffer>,
+    uploaded: Option<[u8; GAMMA_BYTES]>,
+}
+
+impl GammaCache {
+    fn should_upload(&mut self, buffer: &wgpu::Buffer, bytes: [u8; GAMMA_BYTES]) -> bool {
+        if self.buffer.as_ref() == Some(buffer) && self.uploaded == Some(bytes) {
+            return false;
+        }
+        self.buffer = Some(buffer.clone());
+        self.uploaded = Some(bytes);
+        true
+    }
+
+    pub(crate) fn write_if_changed(
+        &mut self,
+        queue: &wgpu::Queue,
+        globals_buffer: &wgpu::Buffer,
+        gamma_offset: u64,
+        params: &GammaParams,
+    ) {
+        let mut bytes = [0u8; GAMMA_BYTES];
+        bytes.copy_from_slice(bytemuck::bytes_of(params));
+        if self.should_upload(globals_buffer, bytes) {
+            queue.write_buffer(globals_buffer, gamma_offset, &bytes);
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct SceneGlobals {
@@ -96,6 +130,11 @@ impl SceneGlobals {
     /// The bind group of scene `index`'s globals, as last written.
     pub(crate) fn bind_group(&self, index: usize) -> &wgpu::BindGroup {
         &self.bind_groups[index]
+    }
+
+    /// Number of uniform-buffer slots currently allocated for per-scene globals.
+    pub(crate) fn capacity(&self) -> usize {
+        self.bind_groups.len()
     }
 }
 
