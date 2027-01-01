@@ -2067,6 +2067,11 @@ impl WgpuRenderer {
             log::error!("{error:#}");
             return None;
         }
+        crate::fast::atlas::AtlasEvictor::after_render(
+            &mut core.fast_frame.atlas_evictor,
+            &self.atlas,
+            scene,
+        );
 
         gpui::frame_stats::record(gpui::frame_stats::Phase::Encode, encode_start);
         Some(frame)
@@ -3496,6 +3501,10 @@ impl WgpuRenderer {
         };
         // The scroll layers' tiles too: rasterized again on the next scroll, not held while idle.
         crate::fast::layers::TileCache::clear(&mut core.fast_frame.layers);
+        crate::fast::atlas::AtlasEvictor::on_idle(
+            &mut core.fast_frame.atlas_evictor,
+            &core.atlas,
+        );
         let resources = &mut core.resources;
         resources.release_targets_idle_at(Instant::now());
         // A dropped texture is only freed when the device is next maintained, which a frame

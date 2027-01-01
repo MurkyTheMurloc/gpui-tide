@@ -48,6 +48,7 @@ pub(crate) struct FrameState {
     pub(crate) depth: DepthTargets,
     pub(crate) layers: TileCache,
     pub(crate) clips: crate::fast::rounded_clip::ClipPool,
+    pub(crate) atlas_evictor: crate::fast::atlas::AtlasEvictor,
     paints: Vec<PathPaint>,
     curves: Vec<PathCurve>,
     tiles: Vec<PathTile>,
