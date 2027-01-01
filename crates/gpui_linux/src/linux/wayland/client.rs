@@ -244,6 +244,7 @@ pub struct Globals {
     pub activation: Option<xdg_activation_v1::XdgActivationV1>,
     pub compositor: wl_compositor::WlCompositor,
     pub fast_subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
+    pub fast_presentation: crate::fast::presentation::PresentationState,
     pub cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pub data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     pub primary_selection_manager:
@@ -311,6 +312,7 @@ impl Globals {
                 .context("Wayland compositor does not provide xdg_wm_base")?,
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             fast_subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
+            fast_presentation: crate::fast::presentation::bind(&globals, &qh),
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
@@ -563,6 +565,7 @@ pub(crate) struct KeyRepeat {
     delay: Duration,
     current_id: u64,
     current_keycode: Option<xkb::Keycode>,
+    fast_timer: crate::fast::wayland_fixes::RepeatTimer,
 }
 
 pub(crate) enum PendingActivation {
@@ -671,8 +674,17 @@ impl WaylandClientStatePtr {
         let state = client.borrow();
         let surface_id = surface_id.clone();
         let this = self.clone();
+        let fast_window_refresh = state
+            .windows
+            .get(&surface_id)
+            .and_then(|w| w.fast_refresh_interval());
+        let fast_retry = crate::fast::wayland_fixes::frame_retry_interval(
+            fast_window_refresh,
+            &state.outputs,
+            FRAME_RETRY_INTERVAL,
+        );
         if let Err(err) = state.loop_handle.insert_source(
-            Timer::from_duration(FRAME_RETRY_INTERVAL),
+            Timer::from_duration(fast_retry),
             move |deadline, _, _| {
                 let Some(client) = this.0.upgrade() else {
                     return TimeoutAction::Drop;
@@ -936,6 +948,7 @@ impl Drop for WaylandConnection {
         if let Some(cursor_shape_device) = &state.cursor_shape_device {
             cursor_shape_device.destroy();
         }
+        crate::fast::wayland_fixes::destroy_pinch_gesture(&mut state.pinch_gesture);
         if let Some(data_device) = &state.data_device {
             data_device.release();
         }
@@ -1066,7 +1079,8 @@ impl WaylandConnection {
             Ok(())
         })?;
 
-        let compositor_gpu = detect_compositor_gpu();
+        let compositor_gpu =
+            crate::fast::wayland_fixes::detect_compositor_gpu(&conn, &globals);
         let gpu_context = Rc::new(RefCell::new(None));
 
         let (frame_ping, frame_ping_source) =
@@ -1143,6 +1157,7 @@ impl WaylandConnection {
                 delay: Duration::from_millis(500),
                 current_id: 0,
                 current_keycode: None,
+                fast_timer: crate::fast::wayland_fixes::RepeatTimer::default(),
             },
             modifiers: Modifiers {
                 shift: false,
@@ -1605,6 +1620,7 @@ impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for Dm
     }
 }
 
+#[allow(dead_code)]
 fn detect_compositor_gpu() -> Option<CompositorGpuHint> {
     let connection = Connection::connect_to_env().ok()?;
     let (globals, mut event_queue) = registry_queue_init::<DmabufProbeState>(&connection).ok()?;
@@ -2070,6 +2086,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     .as_ref()
                     .map(|cursor_shape_manager| cursor_shape_manager.get_pointer(&pointer, qh, ()));
 
+                crate::fast::wayland_fixes::destroy_pinch_gesture(&mut state.pinch_gesture);
                 state.pinch_gesture = state.globals.gesture_manager.as_ref().map(
                     |gesture_manager: &zwp_pointer_gestures_v1::ZwpPointerGesturesV1| {
                         gesture_manager.get_pinch_gesture(&pointer, qh, ())
@@ -2173,13 +2190,21 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 let focused_window = state.keyboard_focused_window.clone();
 
-                let keymap_state = state.keymap_state.as_mut().unwrap();
-                let old_layout =
-                    keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
-                keymap_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                state.modifiers = modifiers_from_xkb(keymap_state);
-                let keymap_state = state.keymap_state.as_mut().unwrap();
-                state.capslock = capslock_from_xkb(keymap_state);
+                let Some((old_layout, fast_modifiers, fast_capslock)) =
+                    crate::fast::wayland_fixes::apply_modifiers(
+                        &mut state.keymap_state,
+                        mods_depressed,
+                        mods_latched,
+                        mods_locked,
+                        group,
+                        modifiers_from_xkb,
+                        capslock_from_xkb,
+                    )
+                else {
+                    return;
+                };
+                state.modifiers = fast_modifiers;
+                state.capslock = fast_capslock;
 
                 let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers: state.modifiers,
@@ -2218,7 +2243,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     return;
                 };
 
-                let keymap_state = state.keymap_state.as_ref().unwrap();
+                let Some(keymap_state) =
+                    crate::fast::wayland_fixes::keymap_ref(&state.keymap_state)
+                else {
+                    return;
+                };
                 let keycode = Keycode::from(key + MIN_KEYCODE);
                 let keysym = keymap_state.key_get_one_sym(keycode);
 
@@ -2278,7 +2307,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         let rate = state.repeat.characters_per_second;
                         let repeat_interval = Duration::from_secs(1) / rate.max(1);
                         let id = state.repeat.current_id;
-                        state
+                        let fast_loop = state.loop_handle.clone();
+                        if !crate::fast::wayland_fixes::prepare_repeat_timer(
+                            &fast_loop,
+                            &mut state.repeat.fast_timer,
+                            rate,
+                        ) {
+                            drop(state);
+                            focused_window.handle_input(input);
+                            return;
+                        }
+                        let fast_repeat_token = state
                             .loop_handle
                             .insert_source(Timer::from_duration(state.repeat.delay), {
                                 let input = PlatformInput::KeyDown(KeyDownEvent {
@@ -2311,6 +2350,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                 }
                             })
                             .unwrap();
+                        crate::fast::wayland_fixes::record_repeat_timer(
+                            &mut state.repeat.fast_timer,
+                            fast_repeat_token,
+                        );
 
                         drop(state);
                         focused_window.handle_input(input);
@@ -2322,6 +2365,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
 
                         if state.repeat.current_keycode == Some(keycode) {
                             state.repeat.current_keycode = None;
+                            let loop_handle = state.loop_handle.clone();
+                            crate::fast::wayland_fixes::cancel_repeat_timer(
+                                &loop_handle,
+                                &mut state.repeat.fast_timer,
+                            );
                         }
 
                         drop(state);

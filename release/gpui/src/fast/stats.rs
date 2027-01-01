@@ -189,7 +189,6 @@ impl MeasureTally {
 
 impl TaffyLayoutEngine {
     /// Counters for the work performed since the last call to [`Self::reset_stats`].
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn stats(&self) -> LayoutStats {
         self.retention.stats
     }
@@ -227,6 +226,21 @@ pub(crate) fn finish_measure_tally(engine: &mut TaffyLayoutEngine, tally: Measur
     stats.measure_calls += tally.calls;
     stats.measure_time += tally.time;
     engine.retention.measured_leaves = tally.leaves;
+}
+
+/// Reports cumulative release-mode layout/shaping counters to `frame_stats`
+/// when `GPUI_FRAME_STATS` is enabled (no-op otherwise).
+#[inline]
+pub(crate) fn record_layout_frame_stats(window: &Window) {
+    if !crate::frame_stats::enabled() {
+        return;
+    }
+    let Some(engine) = window.layout_engine.as_ref() else {
+        return;
+    };
+    let mut stats = engine.stats();
+    stats.lines_shaped = window.text_system().shaping_stats().0;
+    crate::frame_stats::record_layout_stats(stats);
 }
 
 impl Window {

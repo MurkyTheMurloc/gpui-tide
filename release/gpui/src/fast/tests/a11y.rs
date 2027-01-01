@@ -706,3 +706,105 @@ fn a11y_click_reaches_only_the_visible_part_of_a_scrolled_node(cx: &mut TestAppC
     })
     .unwrap();
 }
+
+struct A11yUniformList {
+    scroll: crate::UniformListScrollHandle,
+    count: usize,
+}
+
+impl Render for A11yUniformList {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().bg(crate::rgb(0x111111)).child(
+            crate::uniform_list("a11y-list", self.count, |range, _window, _cx| {
+                range
+                    .map(|ix| {
+                        div()
+                            .id(("a11y-row", ix))
+                            .w(px(200.))
+                            .h(px(20.))
+                            .bg(crate::rgb(0x222222))
+                            .role(accesskit::Role::ListItem)
+                            .aria_label(format!("row-{ix}"))
+                            .child(format!("row-{ix}"))
+                    })
+                    .collect()
+            })
+            .h(px(100.))
+            .w(px(200.))
+            .track_scroll(&self.scroll),
+        )
+    }
+}
+
+/// Virtual list scroll layers stay active when accessibility is active, while
+/// emitting/replaying AccessKit nodes strictly for viewport-visible rows (no
+/// overscan rows) in exact ascending row order across scroll directions.
+#[crate::test]
+fn uniform_list_scroll_layers_stay_active_under_a11y_without_overscan_nodes(
+    cx: &mut TestAppContext,
+) {
+    if !crate::fast::layers::COMPILED {
+        return;
+    }
+    let open = |cx: &mut TestAppContext, layers: bool| {
+        let scroll = crate::UniformListScrollHandle::new();
+        let window = cx.add_window(move |_, _| A11yUniformList { scroll, count: 60 });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.set_scroll_layers(layers);
+            window.set_a11y_active_for_tests(true);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        window
+    };
+
+    let layered = open(cx, true);
+    let plain = open(cx, false);
+    let mut composited = 0;
+    let mut max_held = 0;
+
+    for step in 0..25 {
+        let dy = if step < 15 { -25.0 } else { 20.0 };
+        let mut snapshots = Vec::new();
+        for window in [layered, plain] {
+            cx.update_window(window.into(), |_, window, cx| {
+                let before = window.layout_stats();
+                window.dispatch_event(
+                    crate::PlatformInput::Scroll(crate::ScrollEvent {
+                        position: crate::point(px(20.), px(20.)),
+                        delta: crate::ScrollDelta::Pixels(crate::point(px(0.), px(dy))),
+                        modifiers: Default::default(),
+                        touch_phase: crate::TouchPhase::Moved,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+                let after = window.layout_stats();
+                if window.fast_layers.enabled {
+                    composited += (after.layer_frames_composited - before.layer_frames_composited)
+                        .saturating_sub(
+                            after.layer_frames_repainted - before.layer_frames_repainted,
+                        );
+                    if let Some(layer) = window.fast_layers.layers.values().next() {
+                        max_held = max_held.max(layer.rows.held().count());
+                    }
+                }
+                snapshots.push(a11y_snapshot(window));
+            })
+            .unwrap();
+        }
+        if let Some(diff) = a11y_difference(&snapshots[0], &snapshots[1], 1e-3) {
+            panic!("step {step} (dy={dy}): a11y trees diverged:\n{diff}");
+        }
+    }
+
+    assert!(
+        composited > 0,
+        "uniform_list should composite its scroll layer under active a11y"
+    );
+    assert!(
+        max_held > 6,
+        "scroll layer should retain overscan rows while keeping them out of the a11y tree (max_held={max_held})"
+    );
+}

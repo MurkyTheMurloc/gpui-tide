@@ -65,6 +65,7 @@ pub(crate) struct CosmicTextSystemState {
     pub(crate) loaded_fonts: Vec<LoadedFont>,
     loaded_font_ids_by_key: HashMap<LoadedFontKey, FontId>,
     pub(crate) synthetic_italic: crate::fast::synthetic_italic::Twins,
+    pub(crate) font_index: crate::fast::font_index::CosmicFontIndex,
     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
     /// for every font face in a family.
     font_ids_by_family_cache: HashMap<FontKey, SmallVec<[FontId; 4]>>,
@@ -78,9 +79,10 @@ pub(crate) struct LoadedFont {
     features: CosmicFontFeatures,
     /// crate::fast::synthetic_italic reads it to leave color (emoji) faces upright.
     pub(crate) has_color_glyphs: bool,
-    instantiated_weight: CosmicWeight,
+    /// crate::fast::font_index reads these to index loaded faces by `(id, weight)`.
+    pub(crate) instantiated_weight: CosmicWeight,
     /// empty when not variable
-    wght_coords: SmallVec<[NormalizedCoord; 4]>,
+    pub(crate) wght_coords: SmallVec<[NormalizedCoord; 4]>,
     /// resolved at load time so `layout_line` shares one chain across faces.
     /// `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
@@ -176,6 +178,7 @@ impl CosmicTextSystem {
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: HashMap::default(),
             synthetic_italic: crate::fast::synthetic_italic::Twins::default(),
+            font_index: crate::fast::font_index::CosmicFontIndex::default(),
             font_ids_by_family_cache: HashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
@@ -196,6 +199,7 @@ impl CosmicTextSystem {
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: HashMap::default(),
             synthetic_italic: crate::fast::synthetic_italic::Twins::default(),
+            font_index: crate::fast::font_index::CosmicFontIndex::default(),
             font_ids_by_family_cache: HashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
@@ -591,7 +595,12 @@ impl CosmicTextSystemState {
             size: size(image.placement.width.into(), image.placement.height.into()),
         };
         if !bounds.is_zero() {
-            self.pending_glyph_images.insert(params.clone(), image);
+            crate::fast::atlas::insert_pending_glyph_image(
+                &mut self.pending_glyph_images,
+                params.clone(),
+                bounds,
+                image,
+            );
         }
         Ok(bounds)
     }
@@ -602,11 +611,12 @@ impl CosmicTextSystemState {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+        let fast_pending = self.pending_glyph_images.remove(params);
         if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
             anyhow::bail!("glyph bounds are empty");
         }
 
-        let mut image = match self.pending_glyph_images.remove(params) {
+        let mut image = match fast_pending {
             Some(image) => image,
             None => self.render_glyph_image(params)?,
         };
@@ -699,11 +709,8 @@ impl CosmicTextSystemState {
         weight: CosmicWeight,
     ) -> Result<FontId> {
         // static matches any weight
-        if let Some(ix) = self.loaded_fonts.iter().position(|loaded_font| {
-            loaded_font.font.id() == id
-                && (loaded_font.wght_coords.is_empty() || loaded_font.instantiated_weight == weight)
-        }) {
-            return Ok(FontId(ix));
+        if let Some(font_id) = crate::fast::font_index::lookup(self, id, weight) {
+            return Ok(font_id);
         }
 
         let default_instance = self
