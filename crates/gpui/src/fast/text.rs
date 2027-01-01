@@ -756,7 +756,6 @@ impl LineShaping {
     /// How many lines have been shaped, and how long that took, since the last
     /// [`LineShaping::reset`]. A line answered from the cache is not counted,
     /// so this is the text work the cache failed to save.
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn stats(&self) -> (u64, std::time::Duration) {
         (
             self.lines_shaped.load(Ordering::Relaxed),
@@ -1051,7 +1050,6 @@ impl std::fmt::Debug for LineLayoutIndex {
 impl WindowTextSystem {
     /// Lines shaped by the platform, and the time that took, since the last
     /// [`Self::reset_shaping_stats`]. Lines answered from the cache do not count.
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn shaping_stats(&self) -> (u64, std::time::Duration) {
         self.line_layout_cache.shaping.stats()
     }

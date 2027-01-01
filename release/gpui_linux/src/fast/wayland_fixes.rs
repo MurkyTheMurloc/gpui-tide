@@ -6,7 +6,9 @@
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
-use calloop::{LoopHandle, RegistrationToken, timer::TimeoutAction, timer::Timer};
+use calloop::{LoopHandle, RegistrationToken};
+#[cfg(test)]
+use calloop::timer::{TimeoutAction, Timer};
 use collections::HashMap;
 use gpui_wgpu::CompositorGpuHint;
 use wayland_backend::client::ObjectId;

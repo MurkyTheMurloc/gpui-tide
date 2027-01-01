@@ -15,7 +15,7 @@
 #[derive(Default)]
 pub(crate) struct PassState {
     pipeline: Option<wgpu::RenderPipeline>,
-    bind_groups: [Option<wgpu::BindGroup>; 4],
+    bind_groups: [Option<(wgpu::BindGroup, Option<u32>)>; 4],
 }
 
 impl PassState {
@@ -37,9 +37,29 @@ impl PassState {
         bind_group: &wgpu::BindGroup,
     ) {
         let slot = &mut self.bind_groups[index as usize];
-        if slot.as_ref() != Some(bind_group) {
+        if !slot
+            .as_ref()
+            .is_some_and(|(bound, offset)| bound == bind_group && offset.is_none())
+        {
             pass.set_bind_group(index, bind_group, &[]);
-            *slot = Some(bind_group.clone());
+            *slot = Some((bind_group.clone(), None));
+        }
+    }
+
+    pub(crate) fn set_bind_group_with_offset(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        index: u32,
+        bind_group: &wgpu::BindGroup,
+        offset: u32,
+    ) {
+        let slot = &mut self.bind_groups[index as usize];
+        if !slot
+            .as_ref()
+            .is_some_and(|(bound, bound_offset)| bound == bind_group && *bound_offset == Some(offset))
+        {
+            pass.set_bind_group(index, bind_group, &[offset]);
+            *slot = Some((bind_group.clone(), Some(offset)));
         }
     }
 }
