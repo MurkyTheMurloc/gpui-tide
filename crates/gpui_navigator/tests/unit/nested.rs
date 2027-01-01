@@ -317,4 +317,45 @@ mod nested_tests {
         assert!(result.is_some());
         assert_eq!(result.unwrap().0.config.path, "");
     }
+
+    #[test]
+    fn test_normalize_path_collapses_duplicate_slashes() {
+        assert_eq!(normalize_path("//dashboard"), "/dashboard");
+        assert_eq!(normalize_path("/a//b///c/"), "/a/b/c");
+        assert_eq!(normalize_path("///"), "/");
+        assert_eq!(normalize_path("a//b"), "/a/b");
+        // Already-normalized paths still borrow without allocating
+        assert!(matches!(
+            normalize_path("/dashboard/settings"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn test_resolve_child_route_respects_boundaries_constraints_query_and_multi_segment() {
+        // "/user" must NOT match "/users/42" (segment boundary bug)
+        let detail = Route::new(":id<int>", |_, _, _| gpui::div().into_any_element());
+        let multi = Route::new("settings/profile", |_, _, _| gpui::div().into_any_element());
+        let user_parent = Arc::new(
+            Route::new("/user", |_, _, _| gpui::div().into_any_element())
+                .children(vec![detail.into(), multi.into()]),
+        );
+
+        let params = RouteParams::new();
+        assert!(resolve_child_route(&user_parent, "/users/42", &params, None).is_none());
+
+        // Constraint rejects non-integer, accepts integer with query string stripped
+        assert!(resolve_child_route(&user_parent, "/user/abc", &params, None).is_none());
+        let (matched, matched_params) =
+            resolve_child_route(&user_parent, "/user/42?tab=bio#top", &params, None)
+                .expect("should match constrained int param");
+        assert_eq!(matched.config.path, ":id<int>");
+        assert_eq!(matched_params.get("id").map(String::as_str), Some("42"));
+
+        // Multi-segment child route matches cleanly
+        let (multi_route, _) =
+            resolve_child_route(&user_parent, "/user/settings/profile?x=1", &params, None)
+                .expect("should match multi-segment child");
+        assert_eq!(multi_route.config.path, "settings/profile");
+    }
 }

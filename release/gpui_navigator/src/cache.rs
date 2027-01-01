@@ -154,19 +154,27 @@ impl RouteCache {
         Self::with_capacity(Self::DEFAULT_CAPACITY)
     }
 
+    /// Create a cache with a custom per-sub-cache capacity, returning `None`
+    /// if `capacity` is zero.
+    #[must_use]
+    pub fn try_with_capacity(capacity: usize) -> Option<Self> {
+        let cap = NonZeroUsize::new(capacity)?;
+        Some(Self {
+            parent_cache: LruCache::new(cap),
+            child_cache: LruCache::new(cap),
+            stats: CacheStats::default(),
+        })
+    }
+
     /// Create a cache with a custom per-sub-cache capacity.
     ///
     /// # Panics
     ///
-    /// Panics if `capacity` is zero.
+    /// Panics if `capacity` is zero. Prefer [`try_with_capacity`](Self::try_with_capacity)
+    /// when `capacity` comes from runtime configuration.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
-        let cap = NonZeroUsize::new(capacity).expect("Cache capacity must be non-zero");
-        Self {
-            parent_cache: LruCache::new(cap),
-            child_cache: LruCache::new(cap),
-            stats: CacheStats::default(),
-        }
+        Self::try_with_capacity(capacity).expect("Cache capacity must be non-zero")
     }
 
     /// Clear both sub-caches and increment the invalidation counter.
